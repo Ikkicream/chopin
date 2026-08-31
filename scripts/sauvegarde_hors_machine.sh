@@ -23,10 +23,23 @@ cd "$RACINE" || exit 1
 
 DEPART="$(git rev-parse --abbrev-ref HEAD)"
 
+# Le 2026-08-28, le `git checkout` de retour a été refusé et personne ne l'a vu : le dépôt
+# est resté sur `$BRANCHE-tmp`, et les trois nuits suivantes ont échoué sur « une branche
+# nommée ... existe déjà ». Deux conséquences qu'on ne veut plus jamais :
+# `main` a cessé d'avancer, et les commits de `backup.sh` sont allés se perdre sur une
+# branche orpheline que personne ne regardait.
+# Donc : si on se réveille SUR la branche temporaire, on en sort ; et on efface le résidu
+# avant de commencer, au lieu de buter dessus.
+if [ "$DEPART" = "$BRANCHE-tmp" ]; then
+  DEPART="main"
+  git checkout -f -q "$DEPART" || { echo "[ÉCHEC] impossible de revenir sur $DEPART"; exit 1; }
+fi
+git branch -D "$BRANCHE-tmp" -q 2>/dev/null || true
+
 echouer() {
   echo "[ÉCHEC] $1"
   printf '%s\n%s\n' "$(date -Is)" "$1" > "$DRAPEAU"
-  git checkout -q "$DEPART" 2>/dev/null || true
+  git checkout -f -q "$DEPART" 2>/dev/null || true
   restaurer_non_suivis 2>/dev/null || true
   exit 1
 }
@@ -66,7 +79,7 @@ git rm -r --cached . -q >/dev/null 2>&1
 git add -A >/dev/null 2>&1
 git -c user.name="Genesis Bot" -c user.email="bot@leclientroi.com" \
     commit -q -m "sauvegarde: état au $(date +%Y-%m-%d\ %H:%M)" \
-  || { git checkout -q "$DEPART"; git branch -D "$BRANCHE-tmp" -q 2>/dev/null; \
+  || { git checkout -f -q "$DEPART"; git branch -D "$BRANCHE-tmp" -q 2>/dev/null; \
        echo "[OK] rien de neuf à sauvegarder"; rm -f "$DRAPEAU"; exit 0; }
 
 # `--force` assumé : cette branche est un MIROIR de l'état du jour, pas un historique.
@@ -76,12 +89,17 @@ if git push -q --force origin "$BRANCHE-tmp:$BRANCHE" 2>&1 | tail -5; then
   echo "[OK] sauvegarde poussée sur $BRANCHE"
   rm -f "$DRAPEAU"
 else
-  git checkout -q "$DEPART" 2>/dev/null
+  git checkout -f -q "$DEPART" 2>/dev/null
   git branch -D "$BRANCHE-tmp" -q 2>/dev/null
   echouer "git push refusé — jeton expiré, secret détecté, ou réseau."
 fi
 
-git checkout -q "$DEPART"
+git checkout -f -q "$DEPART" || echouer "retour sur $DEPART impossible — le dépôt resterait sur $BRANCHE-tmp"
 git branch -D "$BRANCHE-tmp" -q 2>/dev/null
 restaurer_non_suivis
+
+# Dernier mot : on vérifie qu'on est bien rentré. Sans ça, l'échec du 28/08 se rejouerait
+# à l'identique — silencieux, et découvert trois jours plus tard.
+ACTUELLE="$(git rev-parse --abbrev-ref HEAD)"
+[ "$ACTUELLE" = "$DEPART" ] || echouer "le dépôt est resté sur $ACTUELLE au lieu de $DEPART"
 exit 0
