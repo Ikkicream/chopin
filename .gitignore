@@ -27,3 +27,9 @@ google-indexing-key.json
 # travail, l'historique git fait déjà ce travail-là et le fait mieux.
 *.bak
 *.bak-*
+
+# Les logs ne sont pas du code — et tant qu'ils étaient suivis, ils salissaient l'arbre
+# à chaque exécution. C'est ce qui a fait échouer le `git checkout` de retour de
+# `sauvegarde_hors_machine.sh` le 2026-08-28, laissant le dépôt bloqué trois jours sur
+# la branche orpheline `sauvegarde/courante-tmp` — et `main` figé au 27/08.
+logs/
