@@ -9460,7 +9460,6 @@ def _build_cron(minute: int, hour: int, days: list) -> str:
 SCRAPE_STALE_TIMEOUT_MIN = 120
 
 
-@app.get("/api/sites/{site}/scrape/live-activity")
 def _lot_vivant(site: str, debut) -> bool:
     """Ce lot bat-il encore ? Le statut vivant ne connaît QUE la dernière collecte.
 
@@ -9487,6 +9486,7 @@ def _lot_vivant(site: str, debut) -> bool:
         return False
 
 
+@app.get("/api/sites/{site}/scrape/live-activity")
 def api_scrape_live_activity(site: str, limit: int = 20):
     """Live-activity feed des scrapes : matche start_scrape + scrape + crédits Serper consommés."""
     import duckdb as _dd, json as _json
