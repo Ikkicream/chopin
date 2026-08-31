@@ -290,6 +290,49 @@ def is_honeypot(email: str) -> tuple[bool, str]:
     return False, ""
 
 
+# ── Étage 3.5 — Concurrents nommés ────────────────────────────────────────────────
+# Camille, 2026-08-29 : les agences marketing et web ne vendent PAS le même service que
+# LeClientRoi. Les classer « concurrent » dans le catalogue des secteurs était une erreur
+# de conception — elle interdisait deux secteurs entiers pour protéger contre DEUX
+# sociétés. Les vrais concurrents sont deux plateformes de SMS marketing local :
+#   · wellpack.fr  — « acquisition locale par SMS marketing », 37 M de profils adressables ;
+#   · spot-hit.fr  — plateforme SMS / RCS / email / vocal multicanal.
+# L'exclusion est donc NOMINATIVE, pas sectorielle. Elle vit ici, au seul point que les
+# trois chemins de collecte traversent (Serper, Basile, acquisition manuelle) : une liste
+# posée dans un seul collecteur laisserait les deux autres la contourner.
+CONCURRENTS_DOMAINES = ("wellpack.fr", "spot-hit.fr")
+# Le nom couvre ce que le domaine rate : une filiale, un domaine de campagne, ou le
+# commercial de chez eux qui laisse une adresse Gmail. Écrit sans tiret ni espace pour
+# attraper « Spot-Hit », « Spot Hit » et « spothit » d'une seule entrée.
+# Frontières de mot obligatoires : « wellpack » est le début de « Wellpackaging », un
+# fabricant d'emballages qui n'a rien à voir. Aplatir la chaîne sans frontière excluait
+# cette société-là par ricochet. On normalise donc les séparateurs en ESPACES (et non en
+# rien), ce qui garde les frontières, et on laisse la regex absorber « Spot-Hit », « Spot
+# Hit » et « spothit » d'une seule alternative.
+CONCURRENTS_NOMS = re.compile(r"\b(wellpack|spot ?hit)\b")
+
+
+def is_concurrent(email: str, prospect: dict | None = None) -> tuple[bool, str]:
+    """Étage 3.5 — concurrent direct de LeClientRoi : ne jamais démarcher.
+
+    Contrôle le domaine, sous-domaines compris (`web-reseau.wellpack.fr` compte), puis —
+    si la fiche est fournie — le nom de société et le site.
+    """
+    domaine = email.split("@", 1)[-1]
+    for d in CONCURRENTS_DOMAINES:
+        if domaine == d or domaine.endswith("." + d):
+            return True, f"concurrent:{d}"
+    if prospect:
+        blob = " ".join(str(prospect.get(k) or "") for k in ("company_name", "website"))
+        # Tout ce qui n'est ni lettre ni chiffre devient un espace : « Spot-Hit »,
+        # « spot_hit » et « https://wellpack.fr/contact » se ramènent au même mot.
+        aplati = re.sub(r"[^a-z0-9]+", " ", blob.lower()).strip()
+        trouve = CONCURRENTS_NOMS.search(aplati)
+        if trouve:
+            return True, f"concurrent:{trouve.group(1).replace(' ', '')}"
+    return False, ""
+
+
 def domain_tier(email: str) -> str:
     """Retourne 'personal', 'b2b_clean', 'b2b_exotic'."""
     domain = email.split("@", 1)[1]
@@ -453,6 +496,10 @@ def validate_and_score(email_raw: str, prospect: dict) -> dict:
         if rejected:
             return {"email": email, "valid": False, "score": 0,
                     "decision": "drop", "reasons": [reason]}
+    rejected, reason = is_concurrent(email, prospect)
+    if rejected:
+        return {"email": email, "valid": False, "score": 0,
+                "decision": "drop", "reasons": [reason]}
     if is_trash_tld(email):
         return {"email": email, "valid": False, "score": 0,
                 "decision": "drop", "reasons": ["trash_tld"]}

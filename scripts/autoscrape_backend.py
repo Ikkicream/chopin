@@ -516,6 +516,11 @@ def run_autoscrape(site: str, sectors, region: str | None = None, dept: str | No
     agents.SERPER_BLOCKED_STATUS = None
     bb.BASILE_BLOCKED_STATUS = None
     basile_available = bool(bb.BASILE_KEY)
+    # Basile peut tomber sans dire « blocked » : un 5xx ou une coupure réseau répétée
+    # renvoie "error", et la collecte le rappelait alors pour chaque ville restante. Trois
+    # échecs d'affilée valent un refus — on le déclare mort pour ce run plutôt que de le
+    # sonner cinquante fois.
+    basile_echecs = 0
 
     # Butoirs de nuit, appliqués ici pour être valables quel que soit l'appelant (le
     # veilleur relançait `--resume` avec le garde-temps de 6 h par défaut : un run repris
@@ -748,8 +753,15 @@ def run_autoscrape(site: str, sectors, region: str | None = None, dept: str | No
                             cum["kept_total"] = cum["valid"]
                             if rb.get("status") == "blocked":
                                 basile_available = False
+                            elif rb.get("status") == "error":
+                                basile_echecs += 1
+                            else:
+                                basile_echecs = 0
                         except Exception:
                             cum["errors"] += 1
+                            basile_echecs += 1
+                        if basile_echecs >= 3:
+                            basile_available = False
                         emit()
 
                 # ── Source 2 : Serper, en complément ─────────────────────────
@@ -853,6 +865,18 @@ def run_autoscrape(site: str, sectors, region: str | None = None, dept: str | No
                           f"({cum['depts_done']}/{cum['depts_total']} dépts · "
                           f"Serper {cum['valid_serper']} + Basile {cum['valid_basile']}).")
         notify_telegram(f"✅ *Autoscrape {site.upper()}* — {scope_label} finie · {cum['valid']} gardés.")
+
+    # Un refus de quota Basile n'arrête pas le run — Serper prend le relais — mais il doit
+    # se VOIR. Le 2026-08-28, Basile a atteint son plafond mensuel à 3 h 38 ; les quinze
+    # passes suivantes ont fini « done » avec zéro contact et aucune alerte n'est partie,
+    # parce que `blocked` ne se lève que si les DEUX sources sont muettes. Une seule source
+    # tombée, c'est déjà une panne de collecte : on l'écrit ici, `alertes` le lit.
+    if bool(bb.BASILE_KEY) and not basile_available:
+        cum["fournisseur_bloque"] = {
+            "source": "basile",
+            "http": bb.BASILE_BLOCKED_STATUS,
+            "quand": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
 
     cum["serper_available"] = serper_available()
     cum["scrape_finished_at"] = time.time()
@@ -959,6 +983,11 @@ def run_all_regions(site: str, sectors, target_contacts: int = TARGET_CONTACTS,
                              progress_cb=lambda s: (total.update({"valid": total["valid"] + s.get("valid", 0)}) or emit(s)),
                              should_stop=should_stop)
         total["regions_done"] += 1
+        # Le drapeau de refus fournisseur voyage dans le statut de la région. `emit()` de
+        # l'itération suivante réécrit le fichier depuis `total` : sans ce report, l'alerte
+        # horaire ne voit plus rien, alors même que la source est toujours muette.
+        if res.get("fournisseur_bloque"):
+            total["fournisseur_bloque"] = res["fournisseur_bloque"]
         # Blocage Serper + pas de Basile = inutile de continuer les régions suivantes
         if res.get("status") == "blocked_serper":
             total["status"] = "blocked_serper"

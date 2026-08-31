@@ -143,8 +143,15 @@ def _req(path: str, body=None, method="POST", raw=False, with_headers=False,
             print(f"  ⏳ 429 rate limit — pause {wait}s puis reprise…", file=sys.stderr)
             time.sleep(wait)
             return _req(path, body, method, raw, with_headers, timeout, _tries + 1)
-        if e.code in (402, 403):
-            # abonnement requis / plan API requis : blocage métier, pas une erreur passagère
+        if e.code in (402, 403, 429):
+            # abonnement requis / plan API requis : blocage métier, pas une erreur passagère.
+            #
+            # Le 429 n'arrive ICI qu'après cinq reprises espacées par le Retry-After : ce
+            # n'est plus une limite passagère, c'est un refus qui dure. Le docstring
+            # l'annonçait depuis toujours ; le code, lui, le laissait tomber dans l'erreur
+            # générique — donc `run_sector_for_dept` renvoyait "error" et non "blocked", la
+            # collecte croyait Basile vivant et le rappelait pour CHAQUE ville restante,
+            # cinq reprises et cinq pauses à chaque fois, sans qu'aucune alerte ne parte.
             BASILE_BLOCKED_STATUS = e.code
             raise RuntimeError(f"BASILE_BLOCKED ({e.code}) sur {path}: "
                                f"{e.read().decode(errors='replace')[:200]}")

@@ -39,6 +39,14 @@ CATALOGUE: dict[str, dict] = {
     "restaurant":        {"label": "Restauration",            "famille": "base client locale"},
     "coiffeur":          {"label": "Coiffure & barbier",      "famille": "base client locale"},
     "garagiste":         {"label": "Garages & carrosserie",   "famille": "base client locale"},
+    # `garagiste` = 45.20A/B, l'ENTRETIEN et la réparation. Il ne couvre pas la VENTE de
+    # véhicules : un concessionnaire ou un mandataire relève de 45.11Z, un code que le
+    # catalogue n'avait pas. Camille l'avait rangé sous « garages » faute de mieux, et
+    # cherchait donc des vendeurs de voitures dans un fichier de garagistes.
+    "concession-auto":   {"label": "Concession & mandataire auto", "famille": "base client locale",
+                          "naf": ["45.11Z", "45.19Z"], "naf_verifie": False},
+    "opticien":          {"label": "Opticiens",              "famille": "base client locale",
+                          "naf": ["47.78A"], "naf_verifie": False},
     "boulanger":         {"label": "Boulangerie",             "famille": "base client locale"},
     "fleuriste":         {"label": "Fleuristes",              "famille": "base client locale"},
     "retail":            {"label": "Commerce de détail",      "famille": "base client locale"},
@@ -83,12 +91,19 @@ CATALOGUE: dict[str, dict] = {
 # interdit = concurrents, démarchage réglementé, données de santé (RGPD).
 DEFAUT: dict[str, list[str]] = {
     "prioritaire": ["immobilier", "restaurant", "coiffeur", "garagiste", "boulanger",
-                    "fleuriste", "retail", "tourisme", "education-formation"],
+                    "fleuriste", "retail", "tourisme", "education-formation",
+                    "concession-auto", "opticien", "agence-marketing", "agence-web"],
     "secondaire":  ["artisan", "plombier", "electricien", "menuisier", "transport",
                     "industrie", "agroalimentaire", "luxe-mode", "services-b2b",
                     "consultant"],
-    "interdit":    ["agence-marketing", "agence-web", "tech-digital", "banque",
-                    "assurance", "avocat", "comptable", "energie", "sante-pharma"],
+    # 2026-08-29 : les agences marketing et web SORTENT de l'interdit. Elles y étaient au
+    # titre de « concurrent », ce qui était faux — elles ne vendent pas de SMS marketing
+    # local. Les deux vrais concurrents sont des SOCIÉTÉS, pas des secteurs : wellpack.fr
+    # et spot-hit.fr, écartées nominativement par `email_validator.is_concurrent`. Ce qui
+    # reste interdit ici l'est pour une raison de DROIT (démarchage réglementé) ou de
+    # données sensibles — pas de concurrence.
+    "interdit":    ["tech-digital", "banque", "assurance", "avocat", "comptable",
+                    "energie", "sante-pharma"],
 }
 
 SCHEMA = """
@@ -201,8 +216,10 @@ def enregistrer(site: str, classement: dict, par: str = "ui") -> dict:
         pool_pg._rendre(c)
 
     retires = retirer_cibles_interdites(site)
+    rendues = rehabiliter_cibles_autorisees(site)
     return {"ok": True, "enregistres": len(lignes),
             "cibles_retirees": retires.get("retirees", 0),
+            "cibles_rendues": rendues.get("rehabilitees", 0),
             **{r: [l[1] for l in lignes if l[2] == r] for r in RANGS}}
 
 
@@ -250,6 +267,38 @@ def retirer_cibles_interdites(site: str = "lcr") -> dict:
     finally:
         c.close()
     return {"retirees": int(n[0] or 0), "secteurs": sorted(inter)}
+
+
+def rehabiliter_cibles_autorisees(site: str = "lcr") -> dict:
+    """Remet en file les cibles d'un secteur qui n'est PLUS interdit.
+
+    `retirer_cibles_interdites` n'avait pas d'inverse : autoriser un secteur à l'écran
+    changeait le classement, mais ses cibles restaient au statut `interdit` et la file
+    continuait de les ignorer — silencieusement, puisque rien ne distingue « aucune cible »
+    de « cibles écartées ». Constaté le 2026-08-29 en sortant les agences de l'interdit :
+    188 cibles seraient restées mortes. Le retrait et la réhabilitation vont par paire.
+
+    On ne touche QUE le statut `interdit` : une cible `done` ou `retired` a été écartée
+    pour une autre raison — objectif atteint, trois passes consommées — et la rouvrir
+    relancerait une collecte que les compteurs ont déjà close.
+    """
+    import duckdb
+    from duck_ouverture import ouvrir
+    inter = interdits(site)
+    try:
+        c = ouvrir(BASE_DIR / "data" / "god_mode.duckdb")
+    except duckdb.Error as e:  # noqa: BLE001 — base occupée : ce n'est pas bloquant
+        return {"rehabilitees": 0, "erreur": str(e)}
+    try:
+        n = c.execute(
+            "SELECT count(*) FROM autoscrape_targets WHERE site_code = ? AND status = 'interdit' "
+            "AND NOT (sector = ANY(?))", [site, list(inter) or [""]]).fetchone()
+        c.execute(
+            "UPDATE autoscrape_targets SET status = 'pending' WHERE site_code = ? "
+            "AND status = 'interdit' AND NOT (sector = ANY(?))", [site, list(inter) or [""]])
+    finally:
+        c.close()
+    return {"rehabilitees": int(n[0] or 0)}
 
 
 def resume_file(site: str = "lcr") -> dict:
