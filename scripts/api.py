@@ -401,6 +401,98 @@ def get_campaigns(request: Request):
 
 # ── /api/admin/superadmin-bar (barre superadmin temps réel) ─────────────────────
 _SB_CACHE = {"ts": 0.0, "routing": 0}
+_CREDITS_CACHE = {"ts": 0.0, "data": None}
+
+
+def _credits_fournisseurs() -> dict:
+    """Ce qu'il reste chez les deux fournisseurs de collecte.
+
+    Les deux ne se racontent pas pareil, et la barre ne doit pas faire semblant du
+    contraire :
+
+    - Serper expose un solde en direct, et on journalise chaque appel — on peut donc
+      dire le solde ET le rythme auquel il descend. Un solde sans rythme ne dit rien :
+      4 994 crédits, c'est six mois si Basile porte la collecte, deux jours s'il tombe.
+    - Basile n'expose RIEN. Son API n'a aucune route de quota (cf. docs/basile-api.md
+      §3) : on apprend qu'il est à sec quand il répond 402, pas avant. On affiche donc
+      un état, pas un chiffre inventé — et la date de retour, qui elle est connue :
+      le quota mensuel du plan `api` repart le 1er du mois à 00 h 00 UTC.
+    """
+    import time as _t
+    from datetime import datetime, timezone
+
+    out = {"serper": {"solde": None, "ok": False, "conso_jour": None,
+                      "conso_24h": None, "jours_restants": None},
+           "basile": {"bloque": False, "http": None, "depuis": None,
+                      "quota_mensuel": 250000, "reset_le": None}}
+
+    # ── Serper : solde live + rythme de consommation ──────────────────────────
+    try:
+        _scripts_dans_le_chemin()
+        import god_mode_agents as _gma
+        bal = _gma.serper_balance() or {}
+        out["serper"]["solde"] = bal.get("balance")
+        out["serper"]["ok"] = bool(bal.get("ok"))
+    except Exception:  # noqa: BLE001 — un solde absent vaut mieux qu'une barre cassée
+        pass
+    try:
+        c = _duck(BASE_DIR / "data" / "god_mode.duckdb")
+        try:
+            # Moyenne sur 7 jours plutôt que la journée en cours : à 9 h du matin, la
+            # conso du jour dit toujours « il reste une éternité ».
+            conso = c.execute(
+                "SELECT coalesce(sum(credits), 0) / 7.0 FROM god_mode_serper_calls "
+                "WHERE created_at > now() - INTERVAL 7 DAY").fetchone()[0] or 0
+            # Et les dernières 24 h, qui disent une chose différente : Serper brûle-t-il
+            # MAINTENANT ? Les deux ne se confondent pas. Le 04/09, la moyenne 7 jours
+            # valait 1 170/j — entièrement due aux quatre jours où Basile était à sec —
+            # alors que Serper n'avait plus rien consommé depuis le 1er. Afficher la seule
+            # moyenne aurait annoncé « 4 jours restants » sur un robinet fermé.
+            recent = c.execute(
+                "SELECT coalesce(sum(credits), 0) FROM god_mode_serper_calls "
+                "WHERE created_at > now() - INTERVAL 1 DAY").fetchone()[0] or 0
+        finally:
+            c.close()
+        conso = round(float(conso))
+        out["serper"]["conso_jour"] = conso
+        out["serper"]["conso_24h"] = round(float(recent))
+        solde = out["serper"]["solde"]
+        if solde is not None and conso > 0:
+            # Autonomie au rythme des 7 derniers jours : à lire comme « si Basile
+            # retombe », pas comme une échéance. C'est la question qui compte, puisque
+            # Serper ne sert qu'à ça.
+            out["serper"]["jours_restants"] = round(solde / conso, 1)
+    except Exception:  # noqa: BLE001
+        pass
+
+    # ── Basile : un état, et la date de retour du quota ───────────────────────
+    # Même règle de fraîcheur que `alertes.py` : personne n'efface `fournisseur_bloque`,
+    # il vit dans le statut du dernier run. Passé six heures sans être réécrit, c'est un
+    # fossile — sinon la barre annoncerait « Basile épuisé » jusqu'à la fin des temps,
+    # y compris après le 1er du mois quand le quota est revenu.
+    try:
+        _scripts_dans_le_chemin()
+        import autoscrape_backend as _asb
+        for site in ("lcr", "mkd"):
+            fb = ((_asb.read_status(site) or {}).get("fournisseur_bloque") or {})
+            if not fb or fb.get("source") != "basile":
+                continue
+            quand = fb.get("quand")
+            try:
+                age_h = (datetime.now(timezone.utc)
+                         - datetime.fromisoformat(str(quand))).total_seconds() / 3600
+            except Exception:  # noqa: BLE001
+                continue
+            if age_h <= 6:
+                out["basile"].update(bloque=True, http=fb.get("http"), depuis=quand)
+                break
+    except Exception:  # noqa: BLE001
+        pass
+
+    maintenant = datetime.now(timezone.utc)
+    an, mois = (maintenant.year + 1, 1) if maintenant.month == 12 else (maintenant.year, maintenant.month + 1)
+    out["basile"]["reset_le"] = datetime(an, mois, 1, tzinfo=timezone.utc).isoformat()
+    return out
 
 @app.get("/api/admin/superadmin-bar")
 async def api_superadmin_bar(request: Request):
@@ -439,8 +531,17 @@ async def api_superadmin_bar(request: Request):
         except Exception:
             pass
 
+    # Cache 5 min : le solde Serper est un appel réseau, la barre interroge toutes les
+    # 15 s, et un solde de crédits ne bouge pas à la seconde.
+    if _t.time() - _CREDITS_CACHE["ts"] > 300 or _CREDITS_CACHE["data"] is None:
+        try:
+            _CREDITS_CACHE.update(ts=_t.time(), data=_credits_fournisseurs())
+        except Exception:  # noqa: BLE001
+            pass
+
     return {"ok": True, "ip": ip, "users_online": users_online,
-            "users_online_list": users_online_list, "campaigns_routing": routing}
+            "users_online_list": users_online_list, "campaigns_routing": routing,
+            "credits": _CREDITS_CACHE["data"]}
 
 
 # ── /api/articles ─────────────────────────────────────────────────────────────
