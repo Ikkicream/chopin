@@ -6596,8 +6596,14 @@ def api_a_rappeler(site: str, request: Request, vue: str = "mes"):
         return JSONResponse(status_code=429, content=gl.refus(etat))
     try:
         res = fb.lister(site, role, user, vue=vue if vue in ("mes", "vivier", "tous") else "mes")
-        n = len(res.get("contacts") or res.get("a_rappeler") or []) if isinstance(res, dict) else 0
-        gl.journaliser(user, role, site, "a-rappeler", n)
+        fiches = (res.get("contacts") or res.get("a_rappeler") or []) if isinstance(res, dict) else []
+        n = len(fiches)
+        # On dit QUELLES fiches ont été servies, pas seulement combien. Le garde compte des
+        # contacts distincts : recharger sa liste d'appels entre deux coups de fil ne doit
+        # plus ressembler à une aspiration de la base.
+        refs = [f.get("contact_id") or f.get("email") for f in fiches
+                if isinstance(f, dict) and (f.get("contact_id") or f.get("email"))]
+        gl.journaliser(user, role, site, "a-rappeler", n, identifiants=refs)
         return res
     except Exception as e:  # noqa: BLE001
         from fastapi.responses import JSONResponse
@@ -6664,6 +6670,58 @@ async def api_a_rappeler_assigner(site: str, request: Request):
         from fastapi.responses import JSONResponse
         return JSONResponse(status_code=403, content=r)
     return r
+
+
+@app.post("/api/sites/{site}/a-rappeler/faire-rappeler")
+async def api_a_rappeler_faire_rappeler(site: str, request: Request):
+    """« À rappeler par le responsable » — transmettre SANS annoncer une signature.
+
+    Il manquait la marche du milieu. Un commercial n'avait que deux gestes : garder le
+    contact, ou appuyer sur « Le client dit oui » — qui envoie des confettis et annonce une
+    affaire conclue. Entre les deux, le cas le plus fréquent n'avait pas de bouton : le
+    prospect mérite un rappel par quelqu'un d'autre, et on ne sait pas encore s'il signera.
+    Faute de geste juste, on prenait le geste faux, et le tableau des ventes s'en trouvait
+    faussé.
+
+    Ici : pas de célébration, pas d'opportunité créée, aucun statut de vente touché. Le
+    contact change de mains et la RAISON voyage avec lui — c'est elle qui fait la valeur du
+    transfert. 160 caractères : de quoi dire « rappelle-le, il hésite sur le prix », pas de
+    quoi écrire un rapport que personne ne lira.
+    """
+    sys.path.insert(0, str(BASE_DIR / "scripts"))
+    import followup_backend as fb
+    from fastapi.responses import JSONResponse
+    role, user = _qui(request)
+    d = await request.json()
+    email = (d.get("email") or "").strip()
+    raison = " ".join((d.get("raison") or "").split())
+    if not email:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "contact manquant"})
+    if not raison:
+        return JSONResponse(status_code=400,
+                            content={"ok": False, "error": "la raison est obligatoire — "
+                                                           "c'est elle qui sert au responsable"})
+    if len(raison) > 160:
+        return JSONResponse(status_code=400,
+                            content={"ok": False, "error": f"raison trop longue ({len(raison)}/160)"})
+
+    responsable = fb.commercial_par_defaut(site)
+    if not responsable:
+        return JSONResponse(status_code=409,
+                            content={"ok": False, "error": "aucun responsable configuré pour ce site"})
+
+    r = fb.assigner(site, email, responsable, role, user)
+    if not r.get("ok"):
+        return JSONResponse(status_code=403, content=r)
+
+    # La trace vaut le transfert : six mois plus tard, on doit pouvoir dire POURQUOI ce
+    # contact a changé de mains, et qui l'a demandé.
+    try:
+        fb.journaliser(site, email, user or "inconnu", "rappel_responsable",
+                       f"À rappeler par {responsable} — {raison}")
+    except Exception:  # noqa: BLE001 — le transfert a eu lieu, le journal ne doit pas l'annuler
+        pass
+    return {"ok": True, "responsable": responsable, "raison": raison}
 
 
 @app.post("/api/sites/{site}/a-rappeler/flash")
@@ -8231,10 +8289,33 @@ def booking_unread(site: str):
 
 @app.post("/api/sites/{site}/booking/{bid}/status")
 async def booking_set_status(site: str, bid: str, request: Request):
+    """« Marquer répondu » : le rendez-vous part aux archives, ET la fiche du client le sait.
+
+    L'archivage marchait déjà ; la trace côté contact, non — elle n'avait jamais été
+    écrite. Un commercial qui rouvrait la fiche ne pouvait pas savoir qu'une demande de
+    rendez-vous avait été reçue, ni qu'on y avait répondu. Rien n'est déclaré gagné ici :
+    on consigne un fait, on ne conclut aucune affaire.
+    """
     sys.path.insert(0, str(BASE_DIR / "scripts"))
     import booking_backend as bb
+    role, user = _qui(request)
     body = await request.json()
-    return bb.set_status(site, bid, body.get("status", "answered"))
+    statut = body.get("status", "answered")
+    r = bb.set_status(site, bid, statut)
+
+    if r.get("ok") and r.get("email"):
+        libelle = {"answered": "répondu", "cancelled": "annulé",
+                   "confirmed": "remis à traiter"}.get(statut, statut)
+        detail = f"Demande de rendez-vous « {r.get('reason_label') or 'sans motif'} »"
+        if r.get("slot_start"):
+            detail += f" du {r['slot_start']}"
+        detail += f" — {libelle} par {user or 'inconnu'}"
+        try:
+            import followup_backend as fb
+            fb.journaliser(site, r["email"], user or "inconnu", "booking", detail)
+        except Exception:  # noqa: BLE001 — le rendez-vous est archivé, le journal ne l'annule pas
+            pass
+    return r
 
 
 @app.get("/api/sites/{site}/cleanup/counts")
@@ -9206,6 +9287,26 @@ async def api_pool_contact_create(site: str, request: Request):
     body = await request.json()
     sys.path.insert(0, str(BASE_DIR / "scripts"))
     from contacts_pool_backend import create_in_pool, upsert_site_history
+
+    # Un contact sans email — celui qu'on n'a eu qu'au téléphone. La base est bâtie sur
+    # l'email comme clé : plutôt que de la rendre facultative partout, on fabrique une
+    # adresse de remplacement, `client+N@cheffer.com`, unique et jamais envoyable.
+    #
+    # ⚠️ Cette adresse est DÉLIVRABLE : le « + » est du sous-adressage, tout ce qu'on lui
+    # enverrait atterrirait dans la boîte client@cheffer.com. Elle n'existe que comme clé.
+    # C'est `email_validator.est_adresse_de_remplacement` qui garantit qu'aucune campagne
+    # ne la vise — le garde est là-bas, pas ici, parce que c'est là que passent TOUS les
+    # chemins d'envoi.
+    if body.get("sans_email") and not (body.get("email") or "").strip():
+        if not (body.get("tel") or "").strip():
+            return {"ok": False, "error": "un contact sans email doit au moins avoir un téléphone"}
+        try:
+            import email_validator as _ev
+            body["email"] = _ev.prochaine_adresse_de_remplacement()
+            body["sans_email_reel"] = True
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": f"adresse de remplacement indisponible: {e}"[:150]}
+
     cid = create_in_pool(body, primary_source=body.get("primary_source", "manual"))
     if not cid:
         return {"ok": False, "error": "invalid email"}
