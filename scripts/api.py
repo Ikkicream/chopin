@@ -3805,10 +3805,22 @@ async def api_track_open(t: str = ""):
             info = sw.resolve_click(t)  # token dédié pixel : clicked_at = date d'ouverture
             email = ((info or {}).get("email") or "").strip().lower()
             if email and "@" in email:
-                _cpb.record_engagement(info.get("site") or "lcr", email, "open",
-                                       info.get("channel") or "maildoso")
-                # Pixel maison : c'est notre propre lien, pas un relais Sweego — pas de
-                # drapeau proxy à transmettre, le défaut convient.
+                site = info.get("site") or "lcr"
+                canal = info.get("channel") or "maildoso"
+                try:
+                    _cpb.record_engagement(site, email, "open", canal)
+                    # Pixel maison : c'est notre propre lien, pas un relais Sweego — pas
+                    # de drapeau proxy à transmettre, le défaut convient.
+                except Exception as _err:
+                    # `contacts.duckdb` n'accepte qu'UN écrivain : tout batch qui la tient
+                    # (nettoyage nocturne, enrichissement, import) fait échouer cette
+                    # écriture. Tant que l'échec était simplement imprimé, l'ouverture
+                    # disparaissait — le 2026-09-21 une journée entière est partie ainsi,
+                    # pixel renvoyant 200 et personne pour s'en apercevoir. On la dépose
+                    # dans la file de secours, `verrou_watchdog.py` la rejouera.
+                    import engagement_spool as _spool
+                    _spool.deposer(site, email, "open", canal)
+                    print(f"[track][open] différée (base occupée) : {_err}")
         except Exception as _e:
             print(f"[track][open] {_e}")
     return Response(content=_GIF, media_type="image/gif",
@@ -5313,8 +5325,11 @@ def api_onoff_appels(site: str, limite: int = 100, numero: str = ""):
 
 
 @app.get("/api/sites/{site}/onoff/messagerie")
-def api_onoff_messagerie(site: str, non_lus: bool = False, limite: int = 100):
-    return _onoff().messagerie(site, seulement_non_lus=non_lus, limite=limite)
+def api_onoff_messagerie(site: str, non_lus: bool = False, limite: int = 100,
+                         lus: bool = False):
+    """`non_lus` = la liste de travail, `lus` = les archives, aucun des deux = tout."""
+    return _onoff().messagerie(site, seulement_non_lus=non_lus, limite=limite,
+                               seulement_lus=lus)
 
 
 @app.post("/api/sites/{site}/onoff/messagerie/{ident}/lu")

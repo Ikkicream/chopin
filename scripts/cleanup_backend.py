@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
@@ -232,9 +233,17 @@ def run_cleanup(mode: str, site: str = "lcr", days: int = 180, limit: int = 200,
 
 def run_cleanup_drain(mode: str, site: str = "lcr", days: int = 180,
                       chunk_size: int = 100, total_limit=None,
-                      progress_cb=None, should_stop=None, source: str = "manual") -> dict:
+                      progress_cb=None, should_stop=None, source: str = "manual",
+                      max_seconds: float | None = None) -> dict:
     """Drain complet : enchaîne des chunks de `chunk_size` jusqu'à épuisement,
     atteinte de `total_limit`, ou stop demandé. Log final `cleanup_drain`.
+
+    `max_seconds` borne la duree totale du drain. Sans borne, cette boucle garde le
+    verrou d ecriture de contacts.duckdb - base a UN SEUL ecrivain - pendant toute la
+    validation reseau : le 2026-09-21 le nettoyage nocturne l a tenu de 03:00 a 13:40,
+    et tout le reste (pixel d ouverture, compteurs, pages contacts) est tombe en silence.
+    Un drain qui n a pas fini rend la main et reprend au run suivant : le pool n est
+    jamais perdu, il est seulement traite plus tard.
 
     progress_cb(cumulative, chunk_stats, chunk_processed, email) — appelé après
     chaque contact, avec :
@@ -244,7 +253,9 @@ def run_cleanup_drain(mode: str, site: str = "lcr", days: int = 180,
       - email : dernier email traité
     """
     cum = {"chunks_done": 0, "total": 0, "valid": 0, "removed": 0,
-           "skipped": 0, "errors": 0, "drained": False, "stopped": False, "source": source}
+           "skipped": 0, "errors": 0, "drained": False, "stopped": False,
+           "timed_out": False, "source": source}
+    _debut = time.monotonic()
 
     def _chunk_progress(chunk_stats, processed, email):
         if progress_cb:
@@ -252,6 +263,11 @@ def run_cleanup_drain(mode: str, site: str = "lcr", days: int = 180,
             except Exception: pass
 
     while True:
+        if max_seconds is not None and (time.monotonic() - _debut) >= max_seconds:
+            # Budget epuise : on sort AVANT d ouvrir un nouveau chunk, donc sans couper
+            # un contact en cours de traitement. Le reliquat part au run suivant.
+            cum["timed_out"] = True
+            break
         if should_stop and should_stop():
             cum["stopped"] = True
             break
