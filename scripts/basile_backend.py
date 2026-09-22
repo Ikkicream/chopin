@@ -153,8 +153,20 @@ def _req(path: str, body=None, method="POST", raw=False, with_headers=False,
             # collecte croyait Basile vivant et le rappelait pour CHAQUE ville restante,
             # cinq reprises et cinq pauses à chaque fois, sans qu'aucune alerte ne parte.
             BASILE_BLOCKED_STATUS = e.code
-            raise RuntimeError(f"BASILE_BLOCKED ({e.code}) sur {path}: "
-                               f"{e.read().decode(errors='replace')[:200]}")
+            corps = e.read().decode(errors="replace")
+            # Basile ne dit JAMAIS son reliquat sur une reponse normale — seulement dans
+            # le corps d un 402 : {"quota":{"monthlyLimit":250000,"remaining":0}}. C est
+            # la seule occasion de recaler le compteur local sur la verite du fournisseur,
+            # alors on la saisit au vol plutot que de la laisser filer dans un message
+            # d erreur tronque.
+            try:
+                q = (json.loads(corps) or {}).get("quota") or {}
+                if "remaining" in q:
+                    import basile_quota as _bq
+                    _bq.reconcilier(int(q["remaining"]))
+            except Exception:  # noqa: BLE001
+                pass
+            raise RuntimeError(f"BASILE_BLOCKED ({e.code}) sur {path}: {corps[:200]}")
         raise RuntimeError(f"HTTP {e.code} sur {path}: {e.read().decode(errors='replace')[:300]}")
     except (urllib.error.URLError, TimeoutError) as e:
         if _tries < 3:
@@ -412,6 +424,14 @@ def run_segment(site: str, kind: str, filters: dict, *, sector: str | None = Non
     if dry_run and samples:
         out["samples"] = samples
     out["status"] = "done"
+    # Ce que cette passe a coute et rapporte. Sans cette ligne, `collected`/`valid` sont
+    # calcules puis jetes a chaque run : c est ce qui rendait le quota du 21/09
+    # impossible a anticiper et le rendement par secteur impossible a comparer.
+    try:
+        import basile_quota as _bq
+        _bq.enregistrer(out, filters)
+    except Exception:  # noqa: BLE001 — la comptabilite ne fait jamais echouer la collecte
+        pass
     return out
 
 
