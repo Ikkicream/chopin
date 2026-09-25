@@ -69,6 +69,22 @@ def html_to_text(html_str: str) -> str:
 
 
 # ── Envoi ───────────────────────────────────────────────────────────────────────
+class EnvoiGroupeInterdit(RuntimeError):
+    """Un appel allait envoyer UN mail visible par plusieurs destinataires."""
+
+
+def _verrou_un_a_un(route: str, body: dict) -> None:
+    """Dernier rempart avant tout appel email : `/send` n'a droit qu'à UNE adresse,
+    sans copie ni copie cachée. Lève plutôt que d'envoyer : un envoi refusé se
+    rattrape, des adresses exposées à des inconnus, jamais."""
+    if route != "/send" or body.get("channel") == "sms" or body.get("provider") == "sms":
+        return
+    n = len(body.get("recipients") or []) + len(body.get("cc") or []) + len(body.get("bcc") or [])
+    if n > 1:
+        raise EnvoiGroupeInterdit(
+            f"/send avec {n} destinataires = mail de groupe, interdit (1 destinataire = 1 mail)")
+
+
 def send_campaign(campaign_id: str, subject: str, html_str: str,
                   recipients: list[str], dry_run: bool = False,
                   utm_campaign: str | None = None, utm_source: str = "sweego") -> dict:
@@ -86,6 +102,12 @@ def send_campaign(campaign_id: str, subject: str, html_str: str,
         html_str = tag_links(html_str, utm_source, "email", utm_campaign or campaign_id or "lcr-mass")
     except Exception:
         pass
+    # ⚖️ 1 destinataire = 1 mail, TOUJOURS (Camille, 2026-09-25 : un mail de groupe
+    # exposant les adresses est interdit par la loi). Sur Sweego, `/send` avec N
+    # adresses envoie UN mail de groupe où chacun voit tous les autres dans « À »
+    # (doc : .claude/skills/sweego/SKILL.md § 1). À partir de 2 destinataires on
+    # passe donc par `/send/bulk/email`, qui envoie un mail séparé à chacun.
+    route = "/send/bulk/email" if len(recipients) >= 2 else "/send"
     body = {
         "provider": "email",
         "campaign-type": "market",
@@ -98,10 +120,12 @@ def send_campaign(campaign_id: str, subject: str, html_str: str,
         "dry-run": bool(dry_run),
     }
     try:
-        r = requests.post(SWEEGO_URL + "/send", headers=_headers(), json=body, timeout=45)
+        _verrou_un_a_un(route, body)
+        r = requests.post(SWEEGO_URL + route, headers=_headers(), json=body, timeout=45)
         if r.status_code == 200:
             d = r.json()
             return {"ok": True, "transaction_id": d.get("transaction_id"),
+                    "swg_uids": d.get("swg_uids"), "route": route,
                     "sent": len(recipients), "dry_run": dry_run}
         return {"ok": False, "error": f"sweego {r.status_code}: {r.text[:300]}"}
     except Exception as e:  # noqa: BLE001
@@ -138,6 +162,7 @@ def send_transactional_email(subject: str, html_str: str, to_email: str,
         "dry-run": False,
     }
     try:
+        _verrou_un_a_un("/send", body)
         r = requests.post(SWEEGO_URL + "/send", headers=_headers(), json=body, timeout=30)
         if r.status_code == 200:
             d = r.json()

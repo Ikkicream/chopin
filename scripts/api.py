@@ -87,6 +87,18 @@ def _duck(chemin):
 app = FastAPI(title="Genesis Dashboard API", version="1.0")
 app.include_router(god_mode_router)
 
+# Mass Mailing (superadmin) — module indépendant, dans `mass_mailing/` à la racine.
+# Monté sous garde : si le module ne s'importe pas, Cheffer démarre quand même et
+# seules les routes /api/mass-mailing manquent (Camille, 2026-09-25 : « tout doit
+# être dans un dossier indépendant »).
+try:
+    from mass_mailing.api.routes import router as _mass_mailing_router
+    from mass_mailing.api.routes import public_router as _mass_mailing_public
+    app.include_router(_mass_mailing_router)
+    app.include_router(_mass_mailing_public)   # lien de désinscription, sans session
+except Exception as _e:  # noqa: BLE001
+    print(f"[api] Mass Mailing non monté : {type(_e).__name__}: {_e}", flush=True)
+
 
 # ── Auth middleware sécurisé ──────────────────────────────────────────────────
 # Politique :
@@ -3906,6 +3918,11 @@ async def api_sweego_webhook(request: Request):
         return {"ok": False, "error": "no recipient"}
 
     campaign_id = data.get("campaign_id") or ""
+    # Mass Mailing (campagnes « mm-… ») est un autre métier : ses statistiques viennent
+    # des logs Sweego et ses désinscriptions de son propre lien. Un clic sur un mail de
+    # masse ne doit pas faire passer un contact Cheffer en lead (2026-09-25).
+    if str(campaign_id).startswith("mm-"):
+        return {"ok": True, "ignore": "mass-mailing"}
     # site detect via campaign_id (on génère lcr-… / mkd-… dans sweego_backend)
     site = "mkd" if str(campaign_id).lower().startswith("mkd") else "lcr"
 
