@@ -30,7 +30,7 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from infra import adresses, pg, stockage  # noqa: E402
+from infra import adresses, domaines, pg, stockage  # noqa: E402
 from jobs.file import ErreurDefinitive  # noqa: E402
 
 import psycopg2.extras  # noqa: E402
@@ -315,7 +315,13 @@ def executer(job: dict) -> dict:
 
     valides = [d for d in a["destinataires"] if d["statut"] == "imported"]
     supprimes = _supprimes([d["hash"] for d in valides], campaign_id)
-    eligibles_mailnjoy = len(valides) - len(supprimes)
+    # Public de la campagne : en B2C, les adresses d'organisation sont écartées DÈS l'import
+    # (elles ne partent pas chez Mailnjoy, donc aucun crédit dépensé). infra/domaines.py.
+    public = pg.valeur("SELECT audience FROM campaigns WHERE id = %(c)s", {"c": campaign_id})
+    r_dom = domaines.regles()
+    hors_cible = {d["hash"] for d in valides
+                  if d["hash"] not in supprimes and domaines.hors_cible(d["email"], public, r_dom)}
+    eligibles_mailnjoy = len(valides) - len(supprimes) - len(hors_cible)
 
     rapport = {k: a[k] for k in ("separateur_nom", "colonnes", "en_tete_devine",
                                  "en_tete_certain", "en_tete_motif",
@@ -325,6 +331,8 @@ def executer(job: dict) -> dict:
                           "normalise": adresses.masquer(l["normalise"])}
                          for l in a["apercu"]]
     rapport["suppressions"] = dict(Counter(supprimes.values()))
+    rapport["public"] = public
+    rapport["hors_cible"] = len(hors_cible)
 
     with pg.connexion() as cur:
         cur.execute("""SELECT status, target_version_id, subject, html_storage_key
@@ -387,6 +395,10 @@ def executer(job: dict) -> dict:
                 rangs.append((tv_id, campaign_id, d["email"], d["hash"], d["ligne"],
                               "imported", "pending", None,
                               "excluded", "suppressed", supprimes[d["hash"]]))
+            elif d["hash"] in hors_cible:
+                rangs.append((tv_id, campaign_id, d["email"], d["hash"], d["ligne"],
+                              "imported", "pending", None,
+                              "excluded", "hors_cible_b2c", None))
             else:
                 rangs.append((tv_id, campaign_id, d["email"], d["hash"], d["ligne"],
                               "imported", "pending", None, "pending", None, None))
@@ -419,10 +431,11 @@ def executer(job: dict) -> dict:
             VALUES (%(c)s, 'worker', %(a)s, 'target.imported', %(r)s, %(p)s::jsonb)
         """, {"c": campaign_id, "a": acteur,
               "r": (f"Cible v{version} importée : {c['uniques']} adresses uniques, "
-                    f"{eligibles_mailnjoy} à valider"),
+                    f"{eligibles_mailnjoy} à valider"
+                    + (f", {len(hors_cible)} adresse(s) d'organisation écartée(s) (campagne B2C)" if hors_cible else "")),
               "p": json.dumps({"target_version_id": str(tv_id), "fichier": nom,
                                "file_hash": empreinte, "compteurs": c,
-                               "suppressions": len(supprimes),
+                               "suppressions": len(supprimes), "hors_cible": len(hors_cible),
                                "statut_precedent": camp["status"]}, ensure_ascii=False)})
 
     return {"target_version_id": str(tv_id), "version": version, "deja_importe": False,

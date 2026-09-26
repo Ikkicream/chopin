@@ -158,7 +158,7 @@ def valider_corps(corps: dict, verifies: set[str] | None = None) -> list[dict]:
 # ── Envoi ───────────────────────────────────────────────────────────────────────
 def envoyer_un(*, destinataire: str, subject: str, html_str: str, texte: str,
                expediteur: dict, campagne: str, tags: list[str] | None = None,
-               dry_run: bool = False) -> dict:
+               dry_run: bool = False, url_desinscription: str | None = None) -> dict:
     """UN mail à UN destinataire, via `/send`. C'est le chemin des campagnes Mass Mailing.
 
     Pourquoi pas `/send/bulk/email` : chaque mail porte son propre lien de
@@ -191,6 +191,14 @@ def envoyer_un(*, destinataire: str, subject: str, html_str: str, texte: str,
     }
     if expediteur.get("reply_to"):
         corps["reply-to"] = {"email": expediteur["reply_to"]}   # objet, pas chaîne (doc)
+    if url_desinscription:
+        # Bouton « Se désinscrire » de Gmail/Outlook/Yahoo (RFC 8058). Doc Sweego
+        # emails/headers/list_unsub : `one-click` = "<mailto:…>,<https://…>" ; le mailto
+        # list-unsub@<domaine d'envoi> est géré par Sweego, l'URL (POST sans interaction) est
+        # la nôtre : POST /api/public/mass-mailing/desinscription. Jamais aussi en `headers`.
+        domaine = expediteur["from_email"].rsplit("@", 1)[-1]
+        corps["list-unsub"] = {"method": "one-click",
+                               "value": f"<mailto:list-unsub@{domaine}>,<{url_desinscription}>"}
     assert len(corps["recipients"]) == 1
     # Chaque champ contrôlé contre la doc AVANT l'appel : un corps invalide ne part pas.
     fautes = [x for x in valider_corps(corps) if not x["ok"]]

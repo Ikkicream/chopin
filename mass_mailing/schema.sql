@@ -500,3 +500,8 @@ CREATE TABLE IF NOT EXISTS rappels (
     created_at              TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS rappels_campagne_idx ON rappels (campaign_id, action, created_at);
+
+-- 2026-09-26 : public de la campagne (B2C = particuliers, B2B = professionnels) et règles
+-- de domaines de Camille (infra/domaines.py). En B2C, les adresses d'organisation sont écartées.
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS audience TEXT CHECK (audience IN ('b2c', 'b2b'));
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS domain_rules JSONB NOT NULL DEFAULT '{}'::jsonb;

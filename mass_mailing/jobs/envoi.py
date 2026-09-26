@@ -27,7 +27,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from infra import controle_html, desinscription, pg, rappel, stockage, sweego  # noqa: E402
+from infra import controle_html, desinscription, domaines, harmonisation, pg, rappel, stockage, sweego  # noqa: E402
 from jobs import clics, file  # noqa: E402
 from jobs.file import ErreurDefinitive  # noqa: E402
 
@@ -92,6 +92,15 @@ def preflight(campaign_id: str, acteur: str) -> dict:
     def ajoute(cle, ok, libelle, bloquant=True):
         ctrl.append({"cle": cle, "ok": bool(ok), "libelle": libelle, "bloquant": bloquant})
 
+    ajoute("public", c.get("audience") in ("b2c", "b2b"), "Public choisi : particuliers (B2C) ou professionnels (B2B)")
+    if c.get("audience") == "b2c":
+        r_dom = domaines.regles()
+        pros = sum(1 for x in pg.lignes("""SELECT email_normalized FROM recipients WHERE campaign_id = %(c)s
+                                             AND target_version_id = %(t)s AND eligibility_status = 'eligible'
+                                             AND submitted_at IS NULL""", {"c": campaign_id, "t": c["target_version_id"]})
+                   if domaines.hors_cible(x["email_normalized"], "b2c", r_dom))
+        ajoute("b2c", pros == 0, "Campagne B2C : aucune adresse d'entreprise ou d'administration" if pros == 0
+               else f"Campagne B2C : {pros} adresse(s) d'entreprise ou d'administration encore dans la cible")
     ajoute("objet", (c["subject"] or "").strip(), "Objet renseigné")
     ajoute("html", html.strip(), "Message HTML présent")
     ajoute("desinscription", True, "Lien de désinscription personnel ajouté en pied de chaque mail")
@@ -102,7 +111,8 @@ def preflight(campaign_id: str, acteur: str) -> dict:
     # bloquants bloquent aussi l'envoi.
     if html.strip():
         an = controle_html.analyser(html, objet=c["subject"] or "", preheader=c["preheader"] or "",
-                                    expediteur=profil or {}, url_miroir=desinscription.url_miroir(campaign_id))
+                                    expediteur=profil or {}, url_miroir=desinscription.url_miroir(campaign_id),
+                                    rappel=c.get("rappel"))
         bloq = [p["message"] for p in an["problemes"] if p["niveau"] == "bloquant"]
         ajoute("controle_message", not bloq,
                f"Contrôle du message : note {an['score']}/100" + (f" — {'; '.join(bloq)}" if bloq else ", aucun problème bloquant"))
@@ -243,6 +253,9 @@ def envoyer_lot(job: dict, *, envoyeur=sweego.envoyer_un) -> dict:
         raise ErreurDefinitive("expéditeur non configuré")
     html = stockage.lire(sb["html_storage_key"]).decode("utf-8", "replace")
     html = sweego.nettoyer_html(html)
+    # Script de vérification : une seule ligne d'en-tête, un seul pré-en-tête.
+    html = harmonisation.harmoniser(html, preheader=camp.get("preheader") or "",
+                                    url_miroir=desinscription.url_miroir(cid))[0]
     # Version texte rédigée à l'étape Message si elle existe, sinon conversion automatique.
     texte = (camp.get("text_content") or "").strip() or sweego.html_vers_texte(html)
     tag = etiquette(cid)
@@ -255,6 +268,17 @@ def envoyer_lot(job: dict, *, envoyeur=sweego.envoyer_un) -> dict:
            AND EXISTS (SELECT 1 FROM suppressions x WHERE x.email_hash = r.email_hash
                          AND (x.scope = 'global' OR (x.scope = 'campaign' AND x.scope_id = r.campaign_id)))
     """, {"s": sb_id})
+    # Dernier verrou B2C : aucune adresse d'organisation ne part d'une campagne grand public,
+    # même si une règle de domaine a changé après la validation.
+    if camp.get("audience") == "b2c":
+        r_dom = domaines.regles()
+        pros = [x["id"] for x in pg.lignes("""SELECT id, email_normalized FROM recipients
+                                               WHERE sending_batch_id = %(s)s AND send_status = 'queued'""", {"s": sb_id})
+                if domaines.hors_cible(x["email_normalized"], "b2c", r_dom)]
+        if pros:
+            pg.ecrire("""UPDATE recipients SET send_status = 'skipped', eligibility_status = 'excluded',
+                                eligibility_reason = 'hors_cible_b2c', updated_at = now()
+                          WHERE id = ANY(%(i)s) AND send_status = 'queued'""", {"i": pros})
     dest = pg.lignes("""SELECT id, email_normalized, email_hash FROM recipients
                          WHERE sending_batch_id = %(s)s AND send_status = 'queued' ORDER BY id""",
                      {"s": sb_id})
@@ -286,7 +310,8 @@ def envoyer_lot(job: dict, *, envoyeur=sweego.envoyer_un) -> dict:
         r = envoyeur(destinataire=d["email_normalized"], subject=sb["subject"],
                      html_str=corps_html,
                      texte=texte + desinscription.texte_pied(d["id"]), expediteur=exp,
-                     campagne=f"mm-{cid}", tags=[tag])
+                     campagne=f"mm-{cid}", tags=[tag],
+                     url_desinscription=desinscription.url(d["id"]))
         # Écrit tout de suite : si le worker meurt en route, on sait qui est parti.
         if r.get("ok"):
             pg.ecrire("""UPDATE recipients SET send_status = 'submitted', submitted_at = now(),
@@ -341,6 +366,20 @@ def _terminer_si_fini(cur, cid) -> None:
 
 
 # ── Statistiques ─────────────────────────────────────────────────────────────
+
+SYNCHRO_TOUTES_LES_S = 600      # l'interface l'annonce : « mise à jour toutes les 10 minutes »
+
+
+def synchroniser_recentes(jours: int = 30) -> int:
+    """Resynchronise les stats de toutes les campagnes parties depuis `jours` jours —
+    appelé par le worker toutes les 10 min (les logs Sweego ont plusieurs minutes de retard)."""
+    n = 0
+    for c in pg.lignes("""SELECT id FROM campaigns WHERE started_at > now() - make_interval(days => %(j)s)
+                           AND status IN ('sending','paused','completed','completed_with_warnings')""", {"j": jours}):
+        synchroniser(str(c["id"]))
+        n += 1
+    return n
+
 
 def synchroniser(campaign_id: str) -> dict:
     """Relit les logs Sweego de la campagne et met à jour chaque destinataire.

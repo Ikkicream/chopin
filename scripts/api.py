@@ -91,13 +91,10 @@ app.include_router(god_mode_router)
 # Monté sous garde : si le module ne s'importe pas, Cheffer démarre quand même et
 # seules les routes /api/mass-mailing manquent (Camille, 2026-09-25 : « tout doit
 # être dans un dossier indépendant »).
-try:
-    from mass_mailing.api.routes import router as _mass_mailing_router
-    from mass_mailing.api.routes import public_router as _mass_mailing_public
-    app.include_router(_mass_mailing_router)
-    app.include_router(_mass_mailing_public)   # lien de désinscription, sans session
-except Exception as _e:  # noqa: BLE001
-    print(f"[api] Mass Mailing non monté : {type(_e).__name__}: {_e}", flush=True)
+# 2026-09-26 : Mass Email a quitté ce process. Il tourne à part (PM2 `mass-mailing-api`,
+# 127.0.0.1:8090, https://mail.cheffer.email), avec PostgreSQL seul — un blocage DuckDB
+# de Cheffer ne peut plus le figer. Nginx lui confie /api/mass-mailing/ et
+# /api/public/mass-mailing/ sur les deux noms. Plus rien n'est monté ici.
 
 
 # ── Auth middleware sécurisé ──────────────────────────────────────────────────
@@ -3930,6 +3927,26 @@ async def api_sweego_webhook(request: Request):
         except Exception as _e:  # noqa: BLE001
             print(f"[sweego_webhook] capture Mass Mailing impossible : {_e}", flush=True)
         return {"ok": True, "ignore": "mass-mailing"}
+    # Seuls les emails envoyés PAR CHEFFER le concernent (2026-09-26). Le compte Sweego est
+    # partagé avec la plateforme LeClientRoi (app.leclientroi.com), qui envoie par les mêmes
+    # domaines : ce webhook recevait donc aussi ses événements. 3 143 rebonds en 30 jours,
+    # alors que Cheffer n'avait rien envoyé par Sweego — et aucune de ces adresses n'avait
+    # jamais reçu un email de Cheffer. Chacun créait un contact, le passait en liste noire
+    # et écrivait dans DuckDB sur le fil principal : l'API se figeait (26/09 midi). Les
+    # clics de ces emails promouvaient même des inconnus en leads.
+    # Règle : une adresse sans AUCUN envoi Cheffer au journal est ignorée, avant toute
+    # écriture. Index partiel `idx_events_sent` : une milliseconde. Journal injoignable →
+    # on traite comme avant (mieux vaut un doublon qu'une désinscription perdue).
+    try:
+        sys.path.insert(0, str(BASE_DIR / "scripts"))
+        import pool_pg as _pp_filtre
+        _connu = _pp_filtre._q("""SELECT 1 FROM email_events WHERE email = %(e)s AND event_type = 'sent' LIMIT 1""",
+                               {"e": email})
+        if not _connu:
+            return {"ok": True, "ignore": "adresse jamais contactée par Cheffer"}
+    except Exception as _e:  # noqa: BLE001
+        print(f"[sweego_webhook] filtre « envoi Cheffer » indisponible : {_e} — événement traité", flush=True)
+
     # site detect via campaign_id (on génère lcr-… / mkd-… dans sweego_backend)
     site = "mkd" if str(campaign_id).lower().startswith("mkd") else "lcr"
 

@@ -96,6 +96,19 @@ def lance() -> int:
         print(f"{len(ECHECS)} ÉCHEC(S) : {', '.join(ECHECS[:6])}")
         return 1
     print("Le garde-fou tient. Aucun email ne peut partir avec une variable non résolue.")
+    print("La pioche ne garde que les contacts complets (2026-09-26)")
+    gab = ["Une idée pour {{entreprise}}", "Bonjour {{prenom}}, votre agence de {{ville}}."]
+    complet = {"email": "a@x.fr", "prenom": "Ana", "societe": "Acme", "city": "Lille"}
+    sans_ville = {"email": "b@x.fr", "prenom": "Bo", "societe": "Beta", "city": ""}
+    sans_prenom = {"email": "c@x.fr", "prenom": "", "societe": "Gamma", "city": "Lyon"}
+    gardes, ecartes = gv.filtrer_complets([complet, sans_ville, sans_prenom], gab)
+    verifie("contact complet gardé", complet in gardes)
+    verifie("contact sans ville écarté", sans_ville not in gardes and ecartes.get("ville") == 1, str(ecartes))
+    verifie("prénom toléré à vide : contact gardé", sans_prenom in gardes)
+    gab_cond = ["Une idée", "Bonjour{{si ville}}, votre agence de {{ville}}{{sinon}}, votre agence{{/si}}."]
+    gardes, ecartes = gv.filtrer_complets([sans_ville], gab_cond)
+    verifie("ville conditionnelle : contact sans ville gardé", sans_ville in gardes, str(ecartes))
+
     return 0
 
 

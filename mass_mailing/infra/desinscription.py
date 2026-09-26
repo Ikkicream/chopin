@@ -2,7 +2,7 @@
 """mass_mailing/infra/desinscription.py — le lien de désinscription de chaque mail.
 
 Chaque mail porte un lien PROPRE à son destinataire :
-    https://api.cheffer.email/api/public/mass-mailing/desinscription?t=<jeton>
+    https://mail.cheffer.email/api/public/mass-mailing/desinscription?t=<jeton>
 
 Le jeton = identifiant du destinataire + signature HMAC-SHA256. Il ne contient pas
 l'adresse (un lien transféré ne la révèle pas) et ne se fabrique pas sans le secret :
@@ -22,7 +22,10 @@ from pathlib import Path
 
 from . import stockage
 
-BASE_PUBLIQUE = os.environ.get("GENESIS_PUBLIC_URL", "https://api.cheffer.email").rstrip("/")
+# Depuis le 2026-09-26, Mass Email a son propre nom : les nouveaux liens (désinscription,
+# page de rappel, version en ligne, piège) y pointent. Les liens déjà envoyés sur
+# api.cheffer.email restent servis — Nginx les confie au même service.
+BASE_PUBLIQUE = os.environ.get("MM_PUBLIC_URL", "https://mail.cheffer.email").rstrip("/")
 CHEMIN = "/api/public/mass-mailing/desinscription"
 _SECRET_FICHIER = stockage.RACINE / ".secret_desinscription"
 
@@ -88,6 +91,18 @@ def pied_de_mail(html: str, recipient_id: int, expediteur_nom: str, *,
     `data-url-type="unsub"` : Sweego compte ce clic comme une désinscription et non
     comme un clic d'intérêt (doc : SKILL.md § 3)."""
     import html as _h
+    import re as _re
+    # Le lien « se désabonner » de la newsletter d'origine est souvent vide (« # ») : il
+    # reçoit le lien de désinscription personnel, comme celui du pied.
+    lien = _h.escape(url(recipient_id), quote=True)
+    # Tout lien de désinscription de la newsletter (marqué à l'import) pointe vers NOTRE
+    # désinscription : c'est elle qui alimente la liste de suppression.
+    html = _re.sub(r'(?is)<a\b(?=[^>]*data-url-type=["\']unsub)[^>]*>',
+                   lambda m: _re.sub(r'(?is)\bhref=(["\']).*?\1', f'href="{lien}"', m.group(0), count=1), html or "")
+    from .harmonisation import a_desinscription
+    if a_desinscription(html, marque_seulement=True):
+        # La newsletter a déjà son pied (RGPD, expéditeur, se désinscrire) : pas de doublon.
+        return html
     qui = _h.escape(raison_sociale or expediteur_nom)
     ligne_adresse = f"<br>{_h.escape(adresse)}" if adresse else ""
     pied = (

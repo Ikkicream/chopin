@@ -599,6 +599,10 @@ def _lot_abandonne(camp: dict, today) -> bool:
         return False
 
 
+# On pioche plus large que le lot : les contacts incomplets sont écartés ensuite.
+PIOCHE_MARGE = 4
+
+
 def dispatch_campaign(cid: str, today: _date | None = None, dry_run: bool = False) -> dict:
     """Exécute le lot du jour pour une campagne. Idempotent par jour."""
     today = today or _date.today()
@@ -648,17 +652,35 @@ def dispatch_campaign(cid: str, today: _date | None = None, dry_run: bool = Fals
         seg = sb.get_segment(geo["segment_id"])
         if not seg or seg.get("site_code") != site:
             return {"ok": False, "error": f"segment {geo['segment_id']} introuvable — campagne bloquée"}
-        contacts = [ct for ct in pool.pick_for_segment(site, seg["rules"], limit=n)
+        contacts = [ct for ct in pool.pick_for_segment(site, seg["rules"], limit=n * PIOCHE_MARGE)
                     if ct.get("email")]
     else:
         for sec in camp.get("sectors", []):
-            for ct in pool.pick_for_campaign(site, sec, limit=n - len(contacts),
+            for ct in pool.pick_for_campaign(site, sec, limit=n * PIOCHE_MARGE - len(contacts),
                                              regions=geo.get("regions"), depts=geo.get("depts"),
                                              engagement=geo.get("engagement")):
                 if ct.get("email") and ct["email"] not in seen:
                     seen.add(ct["email"]); contacts.append(ct)
-            if len(contacts) >= n:
+            if len(contacts) >= n * PIOCHE_MARGE:
                 break
+    # Contacts complets seulement (2026-09-26) : un contact à qui le message laisserait une
+    # variable vide ({{ville}}…) est écarté ICI, pas refusé un par un à l'envoi. On pioche
+    # large (PIOCHE_MARGE) pour que le lot reste plein.
+    try:
+        import html_templates_backend as _htb
+        import garde_variables as _gv
+        _msg = _htb.resolve_campaign_message(site, camp["message_id"]) or {}
+        contacts, _ecartes = _gv.filtrer_complets(
+            contacts, [camp.get("subject") or "", _msg.get("subject") or "", _msg.get("html") or ""])
+        if _ecartes:
+            print(f"[campaign_engine] {cid} : contacts écartés à la pioche faute de "
+                  + ", ".join(f"{v} ({k})" for v, k in _ecartes.items()), flush=True)
+        if not contacts and _ecartes:
+            return {"ok": True, "sent": 0, "stock_incomplet": _ecartes,
+                    "note": "aucun contact complet disponible : tous les contacts restants "
+                            "laisseraient une variable vide (" + ", ".join(_ecartes) + ")"}
+    except Exception as e:  # noqa: BLE001 — le garde de l'envoi reste le dernier rideau
+        print(f"[campaign_engine] filtre de pioche indisponible ({type(e).__name__}: {e})", flush=True)
     # Garde-fou dur : on écarte les contacts déjà servis dans le mois. Le lot du jour peut
     # en sortir plus petit que prévu — c'est voulu : mieux vaut envoyer moins que renvoyer.
     # En régime normal la pioche les a déjà exclus, donc `dropped` doit rester à 0 ; toute

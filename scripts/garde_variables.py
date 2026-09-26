@@ -112,6 +112,34 @@ def manques(gabarits: list[str], contact: dict) -> list[str]:
                   if v in _SOURCE and v not in TOLEREES_A_VIDE and not _valeur(v, contact))
 
 
+def filtrer_complets(contacts: list[dict], gabarits: list[str]) -> tuple[list[dict], dict[str, int]]:
+    """La pioche (2026-09-26) : ne garde que les contacts à qui le message peut partir.
+
+    `manques` n'était appelé qu'à l'envoi : la pioche retenait des contacts incomplets,
+    refusés ensuite un par un. Quand le stock d'une campagne n'a plus que des contacts
+    sans ville, chaque passage piochait les mêmes 20 et n'envoyait rien — sans alerte :
+    Cheffer est resté à zéro envoi le 25/09, une première en trois mois.
+
+    Le conditionnel `{{si ville}}…{{sinon}}…{{/si}}` est appliqué AVANT le contrôle, contact
+    par contact : une variable prévue pour être absente ne doit pas écarter le contact.
+    Rend (contacts complets, {variable manquante: nombre de contacts écartés}).
+    """
+    try:
+        import qualite_message as qm
+        developper = qm.conditionnel
+    except ImportError:
+        developper = lambda g, _c: g  # noqa: E731
+    gardes, ecartes = [], {}
+    for ct in contacts:
+        vides = manques([developper(g or "", ct) for g in gabarits], ct)
+        if vides:
+            for v in vides:
+                ecartes[v] = ecartes.get(v, 0) + 1
+        else:
+            gardes.append(ct)
+    return gardes, ecartes
+
+
 def nettoyer_ponctuation(s: str) -> str:
     """Referme les trous laissés par une variable tolérée vide.
 

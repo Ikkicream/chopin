@@ -89,6 +89,7 @@ def boucle() -> None:
         _log(f"reprise impossible : {e}")
     dernier_menage = 0.0
     dernier_clics = 0.0
+    derniere_synchro = 0.0
     while not _arret:
         _battement("attente")
         if time.time() - dernier_menage > 300:
@@ -109,6 +110,14 @@ def boucle() -> None:
             except Exception as e:  # noqa: BLE001
                 _log(f"clics non traités : {e}")
             dernier_clics = time.time()
+        if time.time() - derniere_synchro > envoi.SYNCHRO_TOUTES_LES_S:
+            try:
+                n = envoi.synchroniser_recentes()
+                if n:
+                    _log(f"statistiques Sweego relues pour {n} campagne(s)")
+            except Exception as e:  # noqa: BLE001 — Sweego injoignable : on réessaie au tour suivant
+                _log(f"statistiques non relues : {e}")
+            derniere_synchro = time.time()
         try:
             for cid in envoi.declencher_programmations():
                 _log(f"campagne {cid} : départ programmé déclenché")

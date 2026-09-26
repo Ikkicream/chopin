@@ -273,7 +273,8 @@ def _domaine(u: str) -> str:
 
 
 def analyser(html: str, *, objet: str = "", preheader: str = "", expediteur: dict | None = None,
-             url_miroir: str | None = None, tester_liens: bool = True) -> dict:
+             url_miroir: str | None = None, tester_liens: bool = True,
+             rappel: dict | None = None) -> dict:
     problemes: list[dict] = []
     corrections: list[str] = []
     brut = html or ""
@@ -376,20 +377,13 @@ def analyser(html: str, *, objet: str = "", preheader: str = "", expediteur: dic
     if nb_unsub:
         corrections.append(f"{nb_unsub} lien(s) de désinscription marqué(s) data-url-type=\"unsub\" : Sweego les compte comme désinscriptions, pas comme clics.")
 
-    # pré-en-tête caché en tête de corps
-    if preheader and "mm-preheader" not in h:
-        bloc = (f'<div class="mm-preheader" style="display:none;max-height:0;overflow:hidden;opacity:0;'
-                f'mso-hide:all">{_html.escape(preheader)}&#8199;&#65279;&#847;</div>')
-        h = re.sub(r"(?is)(<body\b[^>]*>)", r"\1" + bloc, h, count=1)
-        corrections.append("Pré-en-tête inséré (texte affiché après l'objet dans la boîte de réception).")
-
-    # lien « version en ligne » (page miroir)
-    if url_miroir and "mm-miroir" not in h:
-        bloc = (f'<div class="mm-miroir" style="font-family:Arial,sans-serif;font-size:12px;color:#888;'
-                f'text-align:center;padding:8px 0">Le message ne s’affiche pas correctement ? '
-                f'<a href="{url_miroir}" style="color:#888">Voir la version en ligne</a></div>')
-        h = re.sub(r"(?is)(<body\b[^>]*>(?:\s*<div class=\"mm-preheader\".*?</div>)?)", r"\1" + bloc, h, count=1)
-        corrections.append("Lien « Voir la version en ligne » ajouté en haut (page miroir hébergée par Cheffer).")
+    # En-tête harmonisé (script de vérification, 2026-09-26) : un seul pré-en-tête caché,
+    # une seule ligne « pré-en-tête | Voir la version en ligne » — celle de la newsletter
+    # réécrite si elle existe.
+    from .harmonisation import harmoniser
+    h, notes = harmoniser(h, preheader=preheader, url_miroir=url_miroir or "")
+    if notes:
+        corrections.append("En-tête harmonisé : " + " ; ".join(notes) + ".")
 
     # ── Conformité ───────────────────────────────────────────────────────────
     exp = expediteur or {}
@@ -449,7 +443,23 @@ def analyser(html: str, *, objet: str = "", preheader: str = "", expediteur: dic
     # ── Liens ────────────────────────────────────────────────────────────────
     hrefs = [l for l in a.liens]
     vides = liens_vides(h)
-    if vides:
+    if rappel and rappel.get("actif"):
+        # Page de rappel active : à l'envoi, chaque lien hors miroir et désinscription (et
+        # hors tel:/mailto:) passe par elle ; les boutons vides y mènent aussi, puis vers
+        # la redirection choisie. Un lien vide n'est donc plus un problème.
+        contenu = [l for l in hrefs if l["href"].lower().startswith(("http://", "https://"))
+                   and not (url_miroir and l["href"].startswith(url_miroir.split("?")[0]))]
+        # Le « se désabonner » d'origine (data-url-type="unsub") reçoit le lien de
+        # désinscription à l'envoi : il ne compte pas parmi les liens vers la page.
+        vides = [m for m in re.finditer(r'(?is)<a\b[^>]*>', h)
+                 if re.search(r'(?is)\bhref=(["\'])\s*#?\s*\1', m.group(0))
+                 and not re.search(r'(?i)data-url-type=["\']unsub', m.group(0))]
+        _pb(problemes, "info", "Liens",
+            f"Page de rappel active : {len(contenu) + len(vides)} lien(s) mèneront à la page de consentement"
+            + (f", dont {len(vides)} bouton(s) sans adresse" if vides else "") + ".",
+            f"Après la réponse, redirection vers la cible du lien, ou {rappel.get('redirection') or 'la redirection choisie'} pour les boutons sans adresse. "
+            "Le lien miroir, la désinscription et les liens téléphone restent tels quels.")
+    elif vides:
         _pb(problemes, "avertissement", "Liens", f"{len(vides)} lien(s) vide(s) ou « # » : quelle adresse doivent-ils ouvrir ?",
             None, action={"type": "liens_vides", "liens": vides})
     rel = [l["href"] for l in hrefs if l["href"] and not re.match(r"(?i)^(https?:|mailto:|tel:|#)", l["href"])]
