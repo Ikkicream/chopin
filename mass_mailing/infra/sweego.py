@@ -79,6 +79,82 @@ def liens_du_html(html_str: str) -> list[str]:
     return re.findall(r'(?is)<a[^>]+href=["\']([^"\']+)["\']', html_str or "")
 
 
+# ── Domaines d'envoi ────────────────────────────────────────────────────────────
+# Identifiant du compte Sweego : lu dans `.env` (SWEEGO_CLIENT_UUID), sinon celui relevé
+# dans les logs Sweego le 2026-09-25 (préfixe des identifiants de message).
+_CACHE_DOMAINES: dict = {"t": 0.0, "v": None}
+
+
+def client_uuid() -> str:
+    return _env("SWEEGO_CLIENT_UUID", "bd0d7413-26ff-414c-9e31-232382ff1512")
+
+
+def domaines(force: bool = False) -> list[dict]:
+    """Domaines déclarés chez Sweego : [{domain, is_verified, tracking_*}] (cache 10 min)."""
+    import time
+    if not force and _CACHE_DOMAINES["v"] is not None and time.time() - _CACHE_DOMAINES["t"] < 600:
+        return _CACHE_DOMAINES["v"]
+    r = requests.get(f"{SWEEGO_URL}/clients/{client_uuid()}/domains", headers=_headers(), timeout=20)
+    r.raise_for_status()
+    v = [{k: d.get(k) for k in ("uuid", "domain", "is_verified", "tracking_click_enabled", "tracking_open_enabled")}
+         for d in (r.json() or [])]
+    _CACHE_DOMAINES.update(t=time.time(), v=v)
+    return v
+
+
+def domaines_verifies() -> set[str]:
+    return {d["domain"] for d in domaines() if d.get("is_verified")}
+
+
+# ── Contrôle du corps de requête (doc : sending/how_to_send_email_by_api, Body parameters)
+_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def valider_corps(corps: dict, verifies: set[str] | None = None) -> list[dict]:
+    """Chaque champ de `/send` contrôlé contre la doc Sweego. Renvoie une ligne par champ :
+    {champ, ok, valeur, regle}. Un seul `ok: False` suffit à refuser l'envoi."""
+    lignes = []
+
+    def l(champ, ok, valeur, regle):
+        lignes.append({"champ": champ, "ok": bool(ok), "valeur": valeur, "regle": regle})
+
+    rec = corps.get("recipients") or []
+    frm = corps.get("from") or {}
+    dom_from = (frm.get("email") or "").rsplit("@", 1)[-1].lower()
+    l("channel", corps.get("channel") == "email", corps.get("channel"), "Obligatoire, « email »")
+    l("provider", bool(corps.get("provider")), corps.get("provider"), "Obligatoire (« sweego » dans la doc)")
+    l("from.email", bool(_EMAIL.match(frm.get("email") or "")) and (verifies is None or dom_from in verifies),
+      frm.get("email"), "Obligatoire ; domaine vérifié chez Sweego")
+    l("from.name", bool((frm.get("name") or "").strip()), frm.get("name"), "Nom affiché de l'expéditeur")
+    l("recipients", len(rec) == 1 and bool(_EMAIL.match(rec[0].get("email", ""))) if rec else False,
+      f"{len(rec)} destinataire(s)", "Obligatoire ; UN seul destinataire par mail (règle Cheffer)")
+    l("subject", bool((corps.get("subject") or "").strip()), corps.get("subject"), "Obligatoire")
+    has_html, has_txt, has_tpl = bool(corps.get("message-html")), bool(corps.get("message-txt")), bool(corps.get("template-id"))
+    l("message-html / message-txt", (has_html or has_txt or has_tpl) and not (has_html and has_tpl),
+      ("html " if has_html else "") + ("texte" if has_txt else ""), "Au moins un des deux (ou template-id), jamais html ET template-id")
+    ct = corps.get("campaign-type")
+    l("campaign-type", ct in (None, "market", "newsletter", "transac"), ct, "market, newsletter ou transac")
+    cid = corps.get("campaign-id")
+    l("campaign-id", cid is None or isinstance(cid, str), cid, "Texte libre (sert au rattachement des statistiques)")
+    tags = corps.get("campaign-tags") or []
+    l("campaign-tags", len(tags) <= 5 and all(re.fullmatch(r"[A-Za-z0-9-]{1,20}", t) for t in tags),
+      tags, "5 au plus, 1 à 20 caractères [A-Za-z0-9-]")
+    rt = corps.get("reply-to")
+    l("reply-to", rt is None or (isinstance(rt, dict) and bool(_EMAIL.match(rt.get("email") or ""))),
+      rt and rt.get("email"), "Facultatif ; objet {email, name}")
+    hd = corps.get("headers") or {}
+    l("headers", isinstance(hd, dict) and len(hd) <= 5, f"{len(hd)} en-tête(s)", "5 en-têtes personnalisés au plus")
+    lu = corps.get("list-unsub")
+    l("list-unsub", lu is None or (lu.get("method") in ("mailto", "one-click") and bool(lu.get("value"))),
+      "fourni par Sweego" if lu is None else lu.get("method"), "Facultatif ; sinon Sweego pose son propre en-tête")
+    l("dry-run", isinstance(corps.get("dry-run", False), bool), corps.get("dry-run", False), "Booléen")
+    l("force_inline_style", isinstance(corps.get("force_inline_style", False), bool),
+      corps.get("force_inline_style", False), "Booléen : styles passés en ligne")
+    l("attachments / cc / bcc / variables", not any(corps.get(k) for k in ("attachments", "cc", "bcc", "variables")),
+      "aucun", "Non utilisés par Mass Email (cc/bcc exposeraient des adresses)")
+    return lignes
+
+
 # ── Envoi ───────────────────────────────────────────────────────────────────────
 def envoyer_un(*, destinataire: str, subject: str, html_str: str, texte: str,
                expediteur: dict, campagne: str, tags: list[str] | None = None,
@@ -99,7 +175,7 @@ def envoyer_un(*, destinataire: str, subject: str, html_str: str, texte: str,
     corps = {
         "channel": "email",
         "provider": "sweego",                       # valeur de la doc (SKILL.md § 1)
-        "campaign-type": "market",
+        "campaign-type": expediteur.get("campaign_type") or "market",
         "campaign-id": campagne,
         "campaign-tags": [t for t in (tags or []) if re.fullmatch(r"[A-Za-z0-9-]{1,20}", t)][:5],
         "subject": subject,
@@ -108,11 +184,21 @@ def envoyer_un(*, destinataire: str, subject: str, html_str: str, texte: str,
         "recipients": [{"email": destinataire}],     # UN seul, toujours
         "message-html": html_str,
         "message-txt": texte,
+        # Doc Sweego : passe le CSS des blocs <style> en attributs style, seule forme
+        # que Gmail et Outlook appliquent partout.
+        "force_inline_style": True,
         "dry-run": bool(dry_run),
     }
     if expediteur.get("reply_to"):
         corps["reply-to"] = {"email": expediteur["reply_to"]}   # objet, pas chaîne (doc)
     assert len(corps["recipients"]) == 1
+    # Chaque champ contrôlé contre la doc AVANT l'appel : un corps invalide ne part pas.
+    fautes = [x for x in valider_corps(corps) if not x["ok"]]
+    if fautes:
+        return {"ok": False, "definitif": True,
+                "erreur": "requête refusée par le contrôle : " + ", ".join(f["champ"] for f in fautes)}
+    if expediteur.get("_corps_seulement"):
+        return {"ok": True, "corps": corps}
     try:
         r = requests.post(SWEEGO_URL + "/send", headers=_headers(), json=corps, timeout=30)
     except requests.RequestException as e:

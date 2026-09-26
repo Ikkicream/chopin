@@ -48,6 +48,16 @@ CLE_POLITIQUE = {"valid": "deliverable", "risky": "risky", "unknown": "unknown",
 
 PAQUET_ECRITURE = 50
 
+# Adresses que Mailnjoy ne sait pas vérifier (constaté le 2026-09-26 : des yahoo.fr/.com
+# qui répondent « HTTP 500 — Une erreur est survenue » au bout de ~28 s, à chaque fois).
+# Relancer le lot ne sert à rien : il brûlait ses 5 essais puis mourait, et ses ~1 000
+# autres adresses, déjà vérifiées, ne partaient jamais. Après ECHECS_AVANT_INCONNUE
+# passages en échec, l'adresse est classée `unknown` (écartée par la politique par défaut)
+# et le lot se termine — mais SEULEMENT si le reste du lot est vérifié : une vraie panne
+# Mailnjoy (beaucoup d'échecs) reste une erreur passagère, rien n'est classé à tort.
+ECHECS_AVANT_INCONNUE = 2
+PART_MAX_INVERIFIABLES = 0.02   # au plus 2 % du lot
+
 
 def _reglages() -> dict:
     return pg.ligne("""SELECT eligibility_policy, validation_batch_size, mailnjoy_concurrency
@@ -183,7 +193,7 @@ def valider_lot(job: dict, *, verifier: Callable[[str], dict] = mailnjoy.verifie
                             ORDER BY id""", {"l": lot_id})
 
     tampon: list[tuple] = []
-    echecs_transitoires = 0
+    echecs: list[tuple] = []          # (id, erreur) des appels en échec passager
     arret: str | None = None
 
     def vider():
@@ -220,18 +230,60 @@ def valider_lot(job: dict, *, verifier: Callable[[str], dict] = mailnjoy.verifie
             elif res.get("status_code") in (401, 403):
                 arret = res.get("error") or res.get("reason")
             else:
-                echecs_transitoires += 1
+                echecs.append((dest["id"], str(res.get("error") or res.get("reason") or "inconnu")[:200]))
     vider()
 
     if arret:
         pg.ecrire("""UPDATE validation_batches SET status = 'failed', error_code = 'provider',
                             error_message = %(e)s WHERE id = %(l)s""", {"l": lot_id, "e": arret})
         raise ErreurDefinitive(f"lot {lot['sequence_number']} arrêté : {arret}")
-    if echecs_transitoires:
-        # Le job repartira ; seules les adresses encore `pending` seront revérifiées.
-        raise RuntimeError(f"{echecs_transitoires} vérifications en échec transitoire, lot à reprendre")
+    if echecs:
+        restants = _classer_inverifiables(lot_id, lot, echecs)
+        if restants:
+            # Le job repartira ; seules les adresses encore `pending` seront revérifiées.
+            raise RuntimeError(f"{restants} vérifications en échec transitoire, lot à reprendre")
 
     return finaliser_lot(lot_id)
+
+
+def _classer_inverifiables(lot_id: str, lot: dict, echecs: list[tuple]) -> int:
+    """Compte un échec de plus pour chaque adresse en échec ; classe `unknown` celles qui
+    en sont à ECHECS_AVANT_INCONNUE, si le reste du lot est vérifié. Renvoie le nombre
+    d'adresses encore en échec passager (le lot doit alors être repris)."""
+    ids = [i for i, _ in echecs]
+    erreurs = dict(echecs)
+    with pg.connexion() as cur:
+        cur.execute("""UPDATE recipients
+                          SET provider_raw_metadata = COALESCE(provider_raw_metadata, '{}'::jsonb)
+                              || jsonb_build_object('echecs_mailnjoy',
+                                     COALESCE((provider_raw_metadata->>'echecs_mailnjoy')::int, 0) + 1),
+                              updated_at = now()
+                        WHERE id = ANY(%(ids)s) AND validation_status = 'pending'
+                    RETURNING id, (provider_raw_metadata->>'echecs_mailnjoy')::int AS n""", {"ids": ids})
+        comptes = {x["id"]: x["n"] for x in cur.fetchall()}
+        cur.execute("""SELECT count(*) FILTER (WHERE validation_status = 'pending') AS pending, count(*) AS total
+                         FROM recipients WHERE validation_batch_id = %(l)s""", {"l": lot_id})
+        etat = cur.fetchone()
+        mures = [i for i, n in comptes.items() if n >= ECHECS_AVANT_INCONNUE]
+        # Garde-fou : on ne classe que si les adresses encore en attente du lot sont
+        # toutes des « invérifiables » et qu'elles pèsent peu. Sinon, c'est une panne.
+        if not mures or etat["pending"] > len(mures) or etat["pending"] > max(1, PART_MAX_INVERIFIABLES * etat["total"]):
+            return len(comptes)
+        psycopg2.extras.execute_values(cur, """
+            UPDATE recipients r
+               SET validation_status = 'unknown', validation_provider_status = 'erreur_mailnjoy',
+                   validation_reason = v.motif, validated_at = now(), updated_at = now()
+              FROM (VALUES %s) AS v(id, motif)
+             WHERE r.id = v.id AND r.validation_status = 'pending'
+        """, [(i, f"Mailnjoy n'a pas pu la vérifier ({comptes[i]} passages en échec : {erreurs[i]})") for i in mures])
+        cur.execute("""UPDATE validation_batches
+                          SET processed_count = (SELECT count(*) FROM recipients
+                                                  WHERE validation_batch_id = %(l)s AND validation_status <> 'pending')
+                        WHERE id = %(l)s""", {"l": lot_id})
+        _audit(cur, lot["campaign_id"], "validation.inverifiables",
+               f"Lot {lot['sequence_number']} : {len(mures)} adresse(s) que Mailnjoy ne sait pas vérifier, classées « inconnues »",
+               {"lot": str(lot_id), "adresses": len(mures)})
+    return len(comptes) - len(mures)
 
 
 # ── 3. Finaliser : politique d'éligibilité + lot d'envoi ─────────────────────
@@ -286,6 +338,14 @@ def finaliser_lot(lot_id: str) -> dict:
         envoi = None
         if mode == "progressive":
             envoi = _creer_lot_envoi(cur, cid, lot_id, lot["sequence_number"], eligibles)
+            # Rattrapage : si le mode est passé de « tout d'un coup » à « au fil de l'eau »
+            # en cours de validation, les lots déjà validés n'ont pas de lot d'envoi.
+            cur.execute("""SELECT v.id, v.sequence_number, v.eligible_count FROM validation_batches v
+                            WHERE v.campaign_id = %(c)s AND v.status = 'completed' AND v.id <> %(l)s
+                              AND NOT EXISTS (SELECT 1 FROM sending_batches s WHERE s.validation_batch_id = v.id)""",
+                        {"c": cid, "l": lot_id})
+            for manquant in cur.fetchall():
+                _creer_lot_envoi(cur, cid, manquant["id"], manquant["sequence_number"], manquant["eligible_count"])
 
         cur.execute("""SELECT count(*) FILTER (WHERE status <> 'completed') AS restants,
                               count(*) AS total, sum(eligible_count) AS eligibles
@@ -298,7 +358,7 @@ def finaliser_lot(lot_id: str) -> dict:
         if bilan["restants"] == 0:
             if mode == "after_validation":
                 for s, (vb, n) in enumerate(_lots_termines(cur, cid), start=1):
-                    _creer_lot_envoi(cur, cid, vb, s, n)
+                    _creer_lot_envoi(cur, cid, vb, s, n)   # déjà créés : ignorés (index unique)
             cur.execute("""UPDATE campaigns SET status = 'ready_to_schedule', updated_at = now()
                             WHERE id = %(c)s AND status = 'validating_list'""", {"c": cid})
             _audit(cur, cid, "validation.completed",
@@ -344,11 +404,27 @@ def _creer_lot_envoi(cur, cid, vb_id, seq: int, eligibles: int) -> str | None:
 
 def progression(campaign_id: str) -> dict:
     v = pg.ligne("""SELECT count(*) lots, count(*) FILTER (WHERE status = 'completed') valides,
-                           count(*) FILTER (WHERE status = 'failed') en_echec,
+                           -- En échec : le lot lui-même, ou son job mort (essais épuisés) —
+                           -- sinon le bouton « Relancer » n'apparaissait jamais.
+                           count(*) FILTER (WHERE status = 'failed' OR (status <> 'completed' AND EXISTS (
+                               SELECT 1 FROM jobs j WHERE j.status = 'dead' AND j.job_type = 'campaign.validate_batch'
+                                  AND j.payload->>'validation_batch_id' = validation_batches.id::text))) en_echec,
                            COALESCE(sum(total_recipients), 0) adresses,
                            COALESCE(sum(processed_count), 0) verifiees,
                            COALESCE(sum(eligible_count), 0) eligibles
                       FROM validation_batches WHERE campaign_id = %(c)s""", {"c": campaign_id})
+    # Estimation en cours de lot : les verdicts déjà reçus, passés à la politique
+    # d'éligibilité, sans attendre la finalisation du lot.
+    politique = (pg.ligne("SELECT eligibility_policy FROM settings") or {}).get("eligibility_policy") or {}
+    ok_statuts = [s for s, cle in CLE_POLITIQUE.items() if politique.get(cle) == "eligible"]
+    est = pg.ligne("""SELECT count(*) FILTER (WHERE r.validation_status = ANY(%(ok)s)) AS ok,
+                             count(*) FILTER (WHERE r.validation_status NOT IN ('pending','error')) AS verifies
+                        FROM recipients r JOIN validation_batches b ON b.id = r.validation_batch_id
+                       WHERE b.campaign_id = %(c)s
+                         AND r.eligibility_reason IS DISTINCT FROM 'suppressed'""", {"c": campaign_id, "ok": ok_statuts})
+    if v is not None:
+        v["verdicts_eligibles"] = est["ok"] if est else 0
+        v["verdicts_rendus"] = est["verifies"] if est else 0
     e = pg.lignes("""SELECT status, count(*) n, sum(recipients_count) dest
                        FROM sending_batches WHERE campaign_id = %(c)s GROUP BY 1""",
                   {"c": campaign_id})

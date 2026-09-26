@@ -3922,6 +3922,13 @@ async def api_sweego_webhook(request: Request):
     # des logs Sweego et ses désinscriptions de son propre lien. Un clic sur un mail de
     # masse ne doit pas faire passer un contact Cheffer en lead (2026-09-25).
     if str(campaign_id).startswith("mm-"):
+        # … mais on range l'événement brut côté Mass Mailing (clics : URL, IP, navigateur —
+        # le webhook est la seule source qui les donne). Sous garde : jamais d'erreur ici.
+        try:
+            from mass_mailing.jobs.clics import enregistrer_webhook
+            enregistrer_webhook(data)
+        except Exception as _e:  # noqa: BLE001
+            print(f"[sweego_webhook] capture Mass Mailing impossible : {_e}", flush=True)
         return {"ok": True, "ignore": "mass-mailing"}
     # site detect via campaign_id (on génère lcr-… / mkd-… dans sweego_backend)
     site = "mkd" if str(campaign_id).lower().startswith("mkd") else "lcr"

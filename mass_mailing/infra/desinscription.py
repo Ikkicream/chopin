@@ -59,15 +59,42 @@ def url(recipient_id: int) -> str:
     return f"{BASE_PUBLIQUE}{CHEMIN}?t={jeton(recipient_id)}"
 
 
-def pied_de_mail(html: str, recipient_id: int, expediteur_nom: str) -> str:
-    """Ajoute le pied obligatoire (lien de désinscription) juste avant </body>.
+# ── Page miroir (« Voir la version en ligne ») ──────────────────────────────
+CHEMIN_MIROIR = "/api/public/mass-mailing/vue"
+
+
+def _signe_campagne(campaign_id: str) -> str:
+    mac = hmac.new(_secret(), f"mm-vue:{campaign_id}".encode(), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(mac[:12]).decode().rstrip("=")
+
+
+def url_miroir(campaign_id: str) -> str:
+    return f"{BASE_PUBLIQUE}{CHEMIN_MIROIR}?c={campaign_id}.{_signe_campagne(str(campaign_id))}"
+
+
+def lire_jeton_miroir(c: str) -> str | None:
+    try:
+        cid, sig = (c or "").rsplit(".", 1)
+    except ValueError:
+        return None
+    return cid if hmac.compare_digest(sig, _signe_campagne(cid)) else None
+
+
+def pied_de_mail(html: str, recipient_id: int, expediteur_nom: str, *,
+                 raison_sociale: str | None = None, adresse: str | None = None) -> str:
+    """Ajoute le pied obligatoire juste avant </body> : identité de l'expéditeur, raison
+    de la réception, adresse postale si connue, lien de désinscription personnel.
 
     `data-url-type="unsub"` : Sweego compte ce clic comme une désinscription et non
     comme un clic d'intérêt (doc : SKILL.md § 3)."""
+    import html as _h
+    qui = _h.escape(raison_sociale or expediteur_nom)
+    ligne_adresse = f"<br>{_h.escape(adresse)}" if adresse else ""
     pied = (
         '<div style="margin-top:32px;padding-top:12px;border-top:1px solid #e5e5e5;'
-        'font-family:Arial,sans-serif;font-size:12px;color:#888;text-align:center">'
-        f'Vous recevez cet email de la part de {expediteur_nom}. '
+        'font-family:Arial,sans-serif;font-size:12px;line-height:1.5;color:#888;text-align:center">'
+        f'Vous recevez ce message à votre adresse professionnelle de la part de {qui}.'
+        f'{ligne_adresse}<br>'
         f'<a href="{url(recipient_id)}" data-url-type="unsub" style="color:#888">'
         'Se désinscrire</a></div>'
     )

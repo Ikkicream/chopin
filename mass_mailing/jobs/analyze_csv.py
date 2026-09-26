@@ -401,7 +401,10 @@ def executer(job: dict) -> dict:
         """, rangs, page_size=1000)
 
         # Nouvelle cible = validation et préflight à refaire (règles de transition).
-        pret = bool(camp["subject"] and camp["html_storage_key"] and eligibles_mailnjoy > 0)
+        # Parcours de Camille (2026-09-25) : libellé → fichier → validation → message →
+        # planification. La validation n'attend donc plus le message ; celui-ci reste
+        # exigé par les contrôles avant envoi.
+        pret = eligibles_mailnjoy > 0
         cur.execute("""
             UPDATE campaigns
                SET target_version_id = %(tv)s, target_version = %(v)s,

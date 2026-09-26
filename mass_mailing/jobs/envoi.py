@@ -27,8 +27,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from infra import desinscription, pg, stockage, sweego  # noqa: E402
-from jobs import file  # noqa: E402
+from infra import controle_html, desinscription, pg, rappel, stockage, sweego  # noqa: E402
+from jobs import clics, file  # noqa: E402
 from jobs.file import ErreurDefinitive  # noqa: E402
 
 JOB_ENVOYER = "campaign.dispatch_sweego_batch"
@@ -50,6 +50,26 @@ def _audit(cur, cid, acteur_type: str, acteur: str | None, event: str, resume: s
 
 def profil_defaut() -> dict | None:
     return pg.ligne("""SELECT * FROM sender_profiles WHERE active AND is_default LIMIT 1""")
+
+
+def expediteur(c: dict, profil: dict | None, email_hash: str | None = None) -> dict | None:
+    """Le `from` d'un mail : nom, adresse, réponse à — pris sur la campagne (configuré à
+    l'étape Message), le profil ne servant que de valeur par défaut.
+
+    Plusieurs sous-domaines : le domaine est choisi par l'empreinte de l'adresse du
+    destinataire, donc TOUJOURS le même pour une même personne, et réparti de façon
+    stable entre les domaines."""
+    p = profil or {}
+    domaines = [d for d in (c.get("sending_domains") or []) if d] or \
+               ([p["from_email"].rsplit("@", 1)[1]] if p.get("from_email") else [])
+    local = (c.get("from_local") or (p.get("from_email") or "").split("@")[0]).strip()
+    if not domaines or not local:
+        return None
+    d = domaines[int(email_hash[:8], 16) % len(domaines)] if email_hash and len(domaines) > 1 else domaines[0]
+    return {"from_name": (c.get("from_name") or p.get("from_name") or "").strip(),
+            "from_email": f"{local}@{d}", "reply_to": c.get("reply_to") or p.get("reply_to"),
+            "campaign_type": c.get("campaign_type") or "market",
+            "raison_sociale": p.get("raison_sociale"), "adresse_postale": p.get("adresse_postale")}
 
 
 # ── Contrôles avant envoi ────────────────────────────────────────────────────
@@ -78,17 +98,43 @@ def preflight(campaign_id: str, acteur: str) -> dict:
     ajoute("https", not [l for l in liens if l.lower().startswith("http://")],
            "Tous les liens sont en https", bloquant=False)
     ajoute("jetons", "{{" not in html, "Aucune variable {{…}} oubliée dans le message")
-    ajoute("profil", profil is not None, "Profil expéditeur actif"
-           + (f" : {profil['from_name']} <{profil['from_email']}>" if profil else ""))
-    ajoute("cible", eligibles > 0 or (c["dispatch_mode"] == "progressive" and en_validation > 0),
+    # Le contrôle complet du message (liens morts, HTML, anti-spam) : ses problèmes
+    # bloquants bloquent aussi l'envoi.
+    if html.strip():
+        an = controle_html.analyser(html, objet=c["subject"] or "", preheader=c["preheader"] or "",
+                                    expediteur=profil or {}, url_miroir=desinscription.url_miroir(campaign_id))
+        bloq = [p["message"] for p in an["problemes"] if p["niveau"] == "bloquant"]
+        ajoute("controle_message", not bloq,
+               f"Contrôle du message : note {an['score']}/100" + (f" — {'; '.join(bloq)}" if bloq else ", aucun problème bloquant"))
+    exp = expediteur(c, profil)
+    try:
+        verifies = sweego.domaines_verifies()
+    except Exception:  # noqa: BLE001
+        verifies = None
+    doms = c.get("sending_domains") or ([exp["from_email"].split("@")[1]] if exp else [])
+    ajoute("expediteur", bool(exp and exp["from_name"]),
+           "Expéditeur renseigné" + (f" : {exp['from_name']} <{exp['from_email']}>" if exp else ""))
+    ajoute("domaines", bool(doms) and (verifies is None or all(d in verifies for d in doms)),
+           "Sous-domaine(s) vérifié(s) chez Sweego : " + (", ".join(doms) or "aucun")
+           + ("" if verifies is not None else " (liste Sweego illisible)"))
+    ajoute("cible", eligibles > 0 or en_validation > 0,
            f"{eligibles} destinataire(s) éligible(s)"
            + (f", {en_validation} lot(s) encore en validation" if en_validation else ""))
     # Sweego accepte-t-il ce message avec ce profil ? Test à blanc : rien n'est envoyé.
     sw = {"ok": False, "erreur": "non testé"}
-    if profil and html.strip() and (c["subject"] or "").strip():
-        sw = sweego.envoyer_un(destinataire=profil["from_email"], subject=c["subject"],
-                               html_str=desinscription.pied_de_mail(html, 0, profil["from_name"]),
-                               texte=sweego.html_vers_texte(html), expediteur=profil,
+    champs = []
+    if exp and html.strip() and (c["subject"] or "").strip():
+        # Le corps exact qu'enverrait un vrai mail, contrôlé champ par champ (doc Sweego).
+        essai = sweego.envoyer_un(destinataire="controle@example.com", subject=c["subject"],
+                                  html_str=html, texte="x", expediteur={**exp, "_corps_seulement": True},
+                                  campagne=f"mm-{campaign_id}", tags=[etiquette(campaign_id)])
+        if essai.get("corps"):
+            champs = sweego.valider_corps(essai["corps"], verifies)
+        ajoute("champs_sweego", bool(champs) and all(x["ok"] for x in champs),
+               "Requête Sweego conforme à la doc (" + (f"{sum(x['ok'] for x in champs)}/{len(champs)} champs" if champs else essai.get("erreur", "")) + ")")
+        sw = sweego.envoyer_un(destinataire=exp["from_email"], subject=c["subject"],
+                               html_str=desinscription.pied_de_mail(html, 0, exp["from_name"]),
+                               texte=sweego.html_vers_texte(html), expediteur=exp,
                                # Étiquette à part : un test à blanc apparaît quand même
                                # dans les logs Sweego et fausserait les stats de la campagne.
                                campagne="mm-preflight", tags=["mm-preflight"],
@@ -97,7 +143,7 @@ def preflight(campaign_id: str, acteur: str) -> dict:
            + ("" if sw.get("ok") else f" — {sw.get('erreur')}"))
 
     ok = all(x["ok"] for x in ctrl if x["bloquant"])
-    snap = {"ok": ok, "controles": ctrl, "html_hash": c["html_hash"], "subject": c["subject"],
+    snap = {"ok": ok, "controles": ctrl, "champs_sweego": champs, "html_hash": c["html_hash"], "subject": c["subject"],
             "profil_id": str(profil["id"]) if profil else None, "eligibles": eligibles,
             "fait_le": datetime.now(timezone.utc).isoformat(), "par": acteur}
     with pg.connexion() as cur:
@@ -125,8 +171,10 @@ def autoriser(campaign_id: str, acteur: str) -> dict:
             raise ErreurDefinitive("les contrôles avant envoi ne sont pas au vert")
         if snap.get("html_hash") != c["html_hash"] or snap.get("subject") != c["subject"]:
             raise ErreurDefinitive("le message a changé depuis les contrôles : relancez-les")
-        permis = ("ready_to_schedule", "paused") + (
-            ("validating_list",) if c["dispatch_mode"] == "progressive" else ())
+        # Les deux modes peuvent partir pendant la validation : en « progressive », chaque
+        # lot validé part aussitôt ; en « after_validation », les lots d'envoi ne sont créés
+        # qu'à la fin de la validation, et partent alors tous ensemble.
+        permis = ("ready_to_schedule", "paused", "scheduled", "validating_list")
         if c["status"] not in permis:
             raise ErreurDefinitive(f"envoi impossible depuis « {c['status']} »")
         profil = pg.ligne("SELECT * FROM sender_profiles WHERE id = %(p)s",
@@ -150,6 +198,14 @@ def autoriser(campaign_id: str, acteur: str) -> dict:
 def empiler_lots(campaign_id: str) -> int:
     """Un job par lot d'envoi en attente — appelé au feu vert, et à chaque lot validé
     si la campagne envoie déjà (mode progressif)."""
+    c = pg.ligne("""SELECT dispatch_mode,
+                           (SELECT count(*) FROM validation_batches v WHERE v.campaign_id = c.id
+                             AND v.status <> 'completed') AS restants
+                      FROM campaigns c WHERE c.id = %(c)s""", {"c": campaign_id})
+    # « Tout d'un coup » : rien ne part tant que la validation n'est pas finie, même si
+    # des lots d'envoi existent déjà (le mode a pu changer en cours de route).
+    if c and c["dispatch_mode"] == "after_validation" and c["restants"]:
+        return 0
     n = 0
     for sb in pg.lignes("""SELECT id, sequence_number FROM sending_batches
                             WHERE campaign_id = %(c)s AND status = 'pending'
@@ -182,11 +238,13 @@ def envoyer_lot(job: dict, *, envoyeur=sweego.envoyer_un) -> dict:
                         WHERE id = %(s)s""", {"s": sb_id})
     cid = str(sb["campaign_id"])
     profil = pg.ligne("SELECT * FROM sender_profiles WHERE id = %(p)s", {"p": sb["sender_profile_id"]})
-    if not profil:
-        raise ErreurDefinitive("profil expéditeur introuvable")
+    camp = pg.ligne("SELECT * FROM campaigns WHERE id = %(c)s", {"c": cid})
+    if not expediteur(camp, profil):
+        raise ErreurDefinitive("expéditeur non configuré")
     html = stockage.lire(sb["html_storage_key"]).decode("utf-8", "replace")
     html = sweego.nettoyer_html(html)
-    texte = sweego.html_vers_texte(html)
+    # Version texte rédigée à l'étape Message si elle existe, sinon conversion automatique.
+    texte = (camp.get("text_content") or "").strip() or sweego.html_vers_texte(html)
     tag = etiquette(cid)
 
     # Suppression relue MAINTENANT, juste avant le départ.
@@ -197,11 +255,13 @@ def envoyer_lot(job: dict, *, envoyeur=sweego.envoyer_un) -> dict:
            AND EXISTS (SELECT 1 FROM suppressions x WHERE x.email_hash = r.email_hash
                          AND (x.scope = 'global' OR (x.scope = 'campaign' AND x.scope_id = r.campaign_id)))
     """, {"s": sb_id})
-    dest = pg.lignes("""SELECT id, email_normalized FROM recipients
+    dest = pg.lignes("""SELECT id, email_normalized, email_hash FROM recipients
                          WHERE sending_batch_id = %(s)s AND send_status = 'queued' ORDER BY id""",
                      {"s": sb_id})
 
     reglage = pg.ligne("SELECT max_rate_per_minute FROM settings")
+    piege = bool(clics.regles().get("piege_actif", True))
+    rappel_actif = bool((camp.get("rappel") or {}).get("actif"))
     intervalle = 60.0 / max(1, int(reglage["max_rate_per_minute"]))
     verrou, prochain = threading.Lock(), [time.monotonic()]
 
@@ -214,9 +274,18 @@ def envoyer_lot(job: dict, *, envoyeur=sweego.envoyer_un) -> dict:
 
     def un(d):
         cadence()
+        exp = expediteur(camp, profil, d["email_hash"])
+        corps_html = desinscription.pied_de_mail(html, d["id"], exp["from_name"],
+                                                 raison_sociale=exp.get("raison_sociale"),
+                                                 adresse=exp.get("adresse_postale"))
+        if rappel_actif:
+            # Page de rappel : chaque lien de contenu y passe, puis renvoie vers sa cible.
+            corps_html = rappel.envelopper_liens(corps_html, cid, d["id"], (camp.get("rappel") or {}).get("redirection") or "")
+        if piege:
+            corps_html = clics.ajouter_piege(corps_html, d["id"])
         r = envoyeur(destinataire=d["email_normalized"], subject=sb["subject"],
-                     html_str=desinscription.pied_de_mail(html, d["id"], profil["from_name"]),
-                     texte=texte + desinscription.texte_pied(d["id"]), expediteur=profil,
+                     html_str=corps_html,
+                     texte=texte + desinscription.texte_pied(d["id"]), expediteur=exp,
                      campagne=f"mm-{cid}", tags=[tag])
         # Écrit tout de suite : si le worker meurt en route, on sait qui est parti.
         if r.get("ok"):
@@ -295,7 +364,10 @@ def synchroniser(campaign_id: str) -> dict:
             UPDATE recipients SET
                 delivered_at = CASE WHEN %(l)s THEN COALESCE(delivered_at, %(t)s) ELSE delivered_at END,
                 opened_at    = CASE WHEN %(o)s THEN COALESCE(opened_at, %(t)s) ELSE opened_at END,
-                clicked_at   = CASE WHEN %(k)s THEN COALESCE(clicked_at, %(t)s) ELSE clicked_at END,
+                -- Clic : seulement si nous n'avons pas le détail (webhook) de ce destinataire ;
+                -- sinon c'est notre filtre anti-robots qui décide (jobs/clics.py).
+                clicked_at   = CASE WHEN %(k)s AND NOT EXISTS (SELECT 1 FROM clicks k WHERE k.recipient_id = recipients.id)
+                                    THEN COALESCE(clicked_at, %(t)s) ELSE clicked_at END,
                 bounced_at   = CASE WHEN %(b)s THEN COALESCE(bounced_at, %(t)s) ELSE bounced_at END,
                 send_status  = CASE WHEN %(b)s THEN 'bounced' WHEN %(l)s THEN 'delivered' ELSE send_status END,
                 provider_raw_metadata = COALESCE(provider_raw_metadata, '{}'::jsonb)
@@ -352,6 +424,29 @@ def apres_lot_valide(campaign_id: str) -> None:
     empiler_lots(campaign_id)
     with pg.connexion() as cur:
         _terminer_si_fini(cur, campaign_id)
+
+
+def declencher_programmations() -> list[str]:
+    """Appelé par le worker à chaque tour : les campagnes dont l'heure est venue partent.
+    Les contrôles sont refaits au départ ; s'ils échouent, la campagne reste programmée
+    et l'erreur est journalisée (rien ne part sur un message devenu invalide)."""
+    parties = []
+    for c in pg.lignes("""SELECT id FROM campaigns WHERE status = 'scheduled'
+                           AND scheduled_at <= now() ORDER BY scheduled_at LIMIT 5"""):
+        cid = str(c["id"])
+        try:
+            snap = preflight(cid, "planification")
+            if not snap.get("ok"):
+                raise ErreurDefinitive("contrôles avant envoi bloqués au moment du départ")
+            autoriser(cid, "planification")
+            parties.append(cid)
+        except ErreurDefinitive as e:
+            pg.ecrire("""UPDATE campaigns SET status = 'paused', paused_at = now(), updated_at = now()
+                          WHERE id = %(c)s AND status = 'scheduled'""", {"c": cid})
+            with pg.connexion() as cur:
+                _audit(cur, cid, "system", "planification", "sending.schedule_failed",
+                       f"Départ programmé annulé : {e}")
+    return parties
 
 
 EXECUTEURS = {JOB_ENVOYER: envoyer_lot}

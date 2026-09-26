@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import re
 import json
 import sys
 import time
@@ -28,10 +29,11 @@ from fastapi import APIRouter, HTTPException, Request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from infra import adresses, mailnjoy, pg, stockage, sweego  # noqa: E402
-from jobs import analyze_csv, envoi, file, validation  # noqa: E402
+from infra import adresses as adresses_mod  # noqa: E402
+from jobs import analyze_csv, clics, envoi, file, validation  # noqa: E402
 from jobs.file import ErreurDefinitive  # noqa: E402
-from infra import desinscription  # noqa: E402
-from fastapi.responses import HTMLResponse  # noqa: E402
+from infra import controle_html, desinscription, redaction  # noqa: E402
+from fastapi.responses import HTMLResponse, Response  # noqa: E402
 
 router = APIRouter(prefix="/api/mass-mailing", tags=["mass-mailing"])
 # Sans session : le lien de désinscription est cliqué depuis une boîte mail.
@@ -39,6 +41,10 @@ router = APIRouter(prefix="/api/mass-mailing", tags=["mass-mailing"])
 public_router = APIRouter(prefix="/api/public/mass-mailing", tags=["mass-mailing-public"])
 
 STATUTS_EDITABLES = ("draft", "ready_for_validation", "validation_issue", "ready_to_schedule")
+# Le message, l'objet et le mode d'envoi restent modifiables pendant la validation et
+# tant que l'envoi n'est que programmé : l'assistant laisse avancer sans attendre
+# Mailnjoy (Camille, 2026-09-25). Les contrôles sont refaits au départ.
+STATUTS_MESSAGE_EDITABLE = STATUTS_EDITABLES + ("validating_list", "scheduled", "paused")
 
 
 def _superadmin(request: Request) -> str:
@@ -95,15 +101,43 @@ def sante(request: Request):
     }
 
 
+# ── Série quotidienne (courbes de l'accueil) ─────────────────────────────────
+
+@router.get("/stats/serie")
+def serie(request: Request, jours: int = 30):
+    """Envois, livraisons, ouvertures et clics par jour (heure de Paris), toutes campagnes.
+    Lecture seule : sert les courbes des cartes de l'accueil. Les jours sans rien valent 0."""
+    _superadmin(request)
+    jours = max(7, min(int(jours), 90))
+    lignes = pg.lignes("""
+        WITH j AS (SELECT generate_series((now() AT TIME ZONE 'Europe/Paris')::date - (%(n)s - 1),
+                                          (now() AT TIME ZONE 'Europe/Paris')::date, '1 day')::date AS jour),
+             e AS (SELECT (submitted_at AT TIME ZONE 'Europe/Paris')::date AS jour, count(*) n FROM recipients
+                    WHERE submitted_at IS NOT NULL GROUP BY 1),
+             l AS (SELECT (delivered_at AT TIME ZONE 'Europe/Paris')::date AS jour, count(*) n FROM recipients
+                    WHERE delivered_at IS NOT NULL GROUP BY 1),
+             o AS (SELECT (opened_at AT TIME ZONE 'Europe/Paris')::date AS jour, count(*) n FROM recipients
+                    WHERE opened_at IS NOT NULL GROUP BY 1),
+             c AS (SELECT (clicked_at AT TIME ZONE 'Europe/Paris')::date AS jour, count(*) n FROM recipients
+                    WHERE clicked_at IS NOT NULL GROUP BY 1)
+        SELECT j.jour, COALESCE(e.n, 0) envoyes, COALESCE(l.n, 0) livres,
+               COALESCE(o.n, 0) ouverts, COALESCE(c.n, 0) cliques
+          FROM j LEFT JOIN e USING (jour) LEFT JOIN l USING (jour)
+                 LEFT JOIN o USING (jour) LEFT JOIN c USING (jour)
+         ORDER BY j.jour""", {"n": jours})
+    return {"jours": jours, "serie": [{**x, "jour": x["jour"].isoformat()} for x in lignes]}
+
+
 # ── Campagnes ────────────────────────────────────────────────────────────────
 
 @router.get("/campaigns")
-def liste(request: Request):
+def liste(request: Request, archives: bool = False):
     _superadmin(request)
     return {"campaigns": pg.lignes("""
         SELECT c.id, c.internal_name, c.status, c.subject, c.dispatch_mode,
                c.created_at, c.updated_at, c.created_by, c.target_version,
                tv.original_filename, tv.unique_emails, tv.validation_eligible_count,
+               tv.total_rows, fam.safe, fam.risky, fam.spam, fam.non_verifies,
                (SELECT count(*) FROM validation_batches v WHERE v.campaign_id = c.id) AS lots,
                (SELECT count(*) FROM validation_batches v
                  WHERE v.campaign_id = c.id AND v.status = 'completed') AS lots_valides,
@@ -120,13 +154,22 @@ def liste(request: Request):
                       count(*) FILTER (WHERE r.bounced_at IS NOT NULL) AS rebonds
                  FROM recipients r WHERE r.campaign_id = c.id
                   AND r.target_version_id = c.target_version_id) st ON TRUE
+          -- Familles Mailnjoy (consigne Camille 2026-09-25) : Safe = valides (rôle compris),
+          -- Risky = risquées + inconnues, Spam = invalides + jetables (pièges compris).
+          LEFT JOIN LATERAL (
+               SELECT count(*) FILTER (WHERE r.validation_status IN ('valid','role')) AS safe,
+                      count(*) FILTER (WHERE r.validation_status IN ('risky','unknown')) AS risky,
+                      count(*) FILTER (WHERE r.validation_status IN ('invalid','disposable')) AS spam,
+                      count(*) FILTER (WHERE r.validation_status IN ('pending','error')) AS non_verifies
+                 FROM recipients r WHERE r.target_version_id = c.target_version_id
+                  AND r.import_status = 'imported' AND r.eligibility_reason IS DISTINCT FROM 'suppressed') fam ON TRUE
           LEFT JOIN LATERAL (
                SELECT summary, created_at FROM campaign_events e
                 WHERE e.campaign_id = c.id ORDER BY e.created_at DESC LIMIT 1) ev ON TRUE
           LEFT JOIN campaign_target_versions tv ON tv.id = c.target_version_id
-         WHERE c.status <> 'archived'
+         WHERE (c.status = 'archived') = %(archives)s
          ORDER BY c.created_at DESC
-    """)}
+    """, {"archives": archives})}
 
 
 @router.post("/campaigns")
@@ -139,10 +182,16 @@ async def creer(request: Request):
     mode = b.get("dispatch_mode") or "progressive"
     if mode not in ("progressive", "after_validation"):
         raise HTTPException(status_code=422, detail="mode d'envoi inconnu")
-    c = pg.ligne("""INSERT INTO campaigns (internal_name, subject, preheader, dispatch_mode, created_by)
-                    VALUES (%(n)s, %(s)s, %(p)s, %(m)s, %(a)s) RETURNING id""",
+    # Valeurs par défaut de l'expéditeur : celles du profil par défaut, sur le
+    # sous-domaine choisi par Camille (news.leclientroi.email, 2026-09-25).
+    p = envoi.profil_defaut() or {}
+    c = pg.ligne("""INSERT INTO campaigns (internal_name, subject, preheader, dispatch_mode, created_by,
+                                           from_name, from_local, reply_to, sending_domains)
+                    VALUES (%(n)s, %(s)s, %(p)s, %(m)s, %(a)s, %(fn)s, %(fl)s, %(rt)s, %(sd)s) RETURNING id""",
                  {"n": nom[:200], "s": (b.get("subject") or "").strip()[:250] or None,
-                  "p": (b.get("preheader") or "").strip()[:250] or None, "m": mode, "a": acteur})
+                  "p": (b.get("preheader") or "").strip()[:250] or None, "m": mode, "a": acteur,
+                  "fn": p.get("from_name"), "fl": (p.get("from_email") or "info@").split("@")[0] or "info",
+                  "rt": p.get("reply_to"), "sd": ["news.leclientroi.email"]})
     _audit(str(c["id"]), acteur, "campaign.created", f"Campagne « {nom} » créée")
     return {"id": str(c["id"])}
 
@@ -179,8 +228,11 @@ def fiche(campaign_id: str, request: Request):
                            FROM sender_profiles WHERE id = COALESCE(%(p)s,
                                 (SELECT id FROM sender_profiles WHERE is_default AND active LIMIT 1))""",
                       {"p": c["sender_profile_id"]})
+    # L'expéditeur RÉEL (celui de la campagne, le profil ne servant que de valeur par
+    # défaut) : c'est lui que l'écran doit montrer, pas le profil.
+    exp = envoi.expediteur(c, profil) if profil or c.get("from_local") else None
     return {"campaign": c, "cible": tv, "lots": lots, "envois": envois, "jobs": jobs,
-            "journal": journal, "decisions": decisions, "profil": profil,
+            "journal": journal, "decisions": decisions, "profil": profil, "expediteur": exp,
             "stats": envoi.statistiques(campaign_id),
             "progression": validation.progression(campaign_id)}
 
@@ -189,13 +241,36 @@ def fiche(campaign_id: str, request: Request):
 async def modifier(campaign_id: str, request: Request):
     acteur = _superadmin(request)
     c = _campagne(campaign_id)
-    if c["status"] not in STATUTS_EDITABLES:
+    if c["status"] not in STATUTS_MESSAGE_EDITABLE:
         raise HTTPException(status_code=409, detail=f"campagne verrouillée (« {c['status']} »)")
     b = await request.json()
     champs = {k: (b.get(k) or "").strip()[:250] or None
               for k in ("internal_name", "subject", "preheader") if k in b}
     if "dispatch_mode" in b and b["dispatch_mode"] in ("progressive", "after_validation"):
         champs["dispatch_mode"] = b["dispatch_mode"]
+    for k in ("from_name", "reply_to"):
+        if k in b:
+            champs[k] = (b.get(k) or "").strip()[:200] or None
+    if "from_local" in b:
+        loc = (b.get("from_local") or "").strip().lower()
+        if loc and not re.fullmatch(r"[a-z0-9._+-]{1,64}", loc):
+            raise HTTPException(status_code=422, detail="partie avant @ invalide")
+        champs["from_local"] = loc or None
+    if b.get("reply_to") and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", b["reply_to"].strip()):
+        raise HTTPException(status_code=422, detail="adresse de réponse invalide")
+    if "text_content" in b:
+        champs["text_content"] = (b.get("text_content") or "")[:100000] or None
+    if "campaign_type" in b and b["campaign_type"] in ("market", "newsletter"):
+        champs["campaign_type"] = b["campaign_type"]
+    if "sending_domains" in b:
+        doms = [str(d).strip().lower() for d in (b.get("sending_domains") or []) if str(d).strip()]
+        try:
+            verifies = sweego.domaines_verifies()
+        except Exception:  # noqa: BLE001
+            verifies = None
+        if verifies is not None and any(d not in verifies for d in doms):
+            raise HTTPException(status_code=422, detail="domaine non vérifié chez Sweego")
+        champs["sending_domains"] = doms or None
     if not champs:
         return {"ok": True}
     sets = ", ".join(f"{k} = %({k})s" for k in champs)
@@ -210,8 +285,7 @@ def _recalculer_statut(campaign_id: str) -> None:
     """draft ↔ ready_for_validation selon que message ET cible sont présents."""
     pg.ecrire("""
         UPDATE campaigns c SET status = CASE
-            WHEN c.subject IS NOT NULL AND c.html_storage_key IS NOT NULL
-             AND tv.validation_eligible_count > 0 THEN 'ready_for_validation'
+            WHEN tv.validation_eligible_count > 0 THEN 'ready_for_validation'
             ELSE 'draft' END, updated_at = now()
           FROM campaign_target_versions tv
          WHERE c.id = %(c)s AND tv.id = c.target_version_id
@@ -225,7 +299,7 @@ def _recalculer_statut(campaign_id: str) -> None:
 async def deposer_html(campaign_id: str, request: Request):
     acteur = _superadmin(request)
     c = _campagne(campaign_id)
-    if c["status"] not in STATUTS_EDITABLES:
+    if c["status"] not in STATUTS_MESSAGE_EDITABLE:
         raise HTTPException(status_code=409, detail=f"campagne verrouillée (« {c['status']} »)")
     html = ((await request.json()).get("html") or "")
     if not html.strip():
@@ -406,6 +480,62 @@ def lancer_preflight(campaign_id: str, request: Request):
         raise HTTPException(status_code=409, detail=str(e)) from e
 
 
+BAT_MAX_ADRESSES = 5
+
+
+@router.post("/campaigns/{campaign_id}/bat")
+def envoyer_bat(campaign_id: str, request: Request, corps: dict):
+    """BAT : le message de la campagne, tel qu'il partira, à 1-5 adresses de test.
+
+    Doc Sweego (skills/sweego/doc/api/send-send-post.api.md) : le champ `bat` n'existe
+    que pour le SMS. Un BAT email est donc un `/send` réel — il part et compte dans le
+    quota — UN appel par adresse (jamais de mail de groupe). Même HTML nettoyé, même
+    version texte, même expéditeur, même pied de mail que l'envoi réel ; étiquette
+    `mm-bat` à part pour ne pas fausser les statistiques, aucun destinataire créé."""
+    acteur = _superadmin(request)
+    c = _campagne(campaign_id)
+    brutes = corps.get("adresses") or []
+    if not isinstance(brutes, list):
+        raise HTTPException(status_code=422, detail="adresses : une liste est attendue")
+    adresses, refusees = [], []
+    for b in brutes:
+        e = adresses_mod.normaliser(str(b))
+        (adresses if e and adresses_mod.syntaxe_valide(e) else refusees).append(e or str(b))
+    adresses = list(dict.fromkeys(adresses))
+    if refusees:
+        raise HTTPException(status_code=422, detail="adresse(s) invalide(s) : " + ", ".join(refusees))
+    if not adresses:
+        raise HTTPException(status_code=422, detail="indiquez au moins une adresse")
+    if len(adresses) > BAT_MAX_ADRESSES:
+        raise HTTPException(status_code=422, detail=f"{BAT_MAX_ADRESSES} adresses au plus par BAT")
+    if not (c.get("subject") or "").strip() or not c.get("html_storage_key"):
+        raise HTTPException(status_code=409, detail="il faut un objet et un message HTML avant un BAT")
+    profil = pg.ligne("SELECT * FROM sender_profiles WHERE id = %(p)s",
+                      {"p": c["sender_profile_id"]}) if c.get("sender_profile_id") else envoi.profil_defaut()
+    if not envoi.expediteur(c, profil):
+        raise HTTPException(status_code=409, detail="expéditeur non configuré (étape Message)")
+    html = sweego.nettoyer_html(stockage.lire(c["html_storage_key"]).decode("utf-8", "replace"))
+    texte = (c.get("text_content") or "").strip() or sweego.html_vers_texte(html)
+    resultats = []
+    for e in adresses:
+        exp = envoi.expediteur(c, profil, adresses_mod.hacher(e))
+        corps_html = desinscription.pied_de_mail(html, 0, exp["from_name"],
+                                                 raison_sociale=exp.get("raison_sociale"),
+                                                 adresse=exp.get("adresse_postale"))
+        if (c.get("rappel") or {}).get("actif"):
+            # Comme l'envoi réel ; destinataire 0 = réponses marquées « test ».
+            corps_html = rappel_mod.envelopper_liens(corps_html, campaign_id, 0, (c.get("rappel") or {}).get("redirection") or "")
+        r = sweego.envoyer_un(destinataire=e, subject=c["subject"],
+                              html_str=corps_html,
+                              texte=texte, expediteur=exp, campagne="mm-bat", tags=["mm-bat"])
+        resultats.append({"adresse": e, "ok": bool(r.get("ok")), "erreur": r.get("erreur"),
+                          "de": exp["from_email"]})
+    _audit(campaign_id, acteur, "bat.sent",
+           f"BAT envoyé à {sum(x['ok'] for x in resultats)}/{len(resultats)} adresse(s)",
+           {"resultats": resultats})
+    return {"resultats": resultats}
+
+
 @router.post("/campaigns/{campaign_id}/envoyer")
 async def autoriser_envoi(campaign_id: str, request: Request):
     """Le feu vert. Exige `confirme: true` : rien ne part sur un simple clic égaré."""
@@ -488,3 +618,510 @@ def desinscription_un_clic(t: str = ""):
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
     return {"ok": True}
+
+
+# ── Planification ────────────────────────────────────────────────────────────
+
+@router.post("/campaigns/{campaign_id}/planifier")
+async def planifier(campaign_id: str, request: Request):
+    """Programme l'envoi à `date` (ISO, fuseau inclus), ou tout de suite si `date` est nul.
+    Les contrôles avant envoi sont refaits maintenant ET au moment du départ."""
+    acteur = _superadmin(request)
+    c = _campagne(campaign_id)
+    b = await request.json()
+    from datetime import datetime, timezone
+    quand = None
+    if b.get("date"):
+        try:
+            quand = datetime.fromisoformat(str(b["date"]).replace("Z", "+00:00"))
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail="date illisible") from e
+        if quand.tzinfo is None:
+            raise HTTPException(status_code=422, detail="la date doit porter son fuseau horaire")
+        if quand <= datetime.now(timezone.utc):
+            raise HTTPException(status_code=422, detail="la date est déjà passée")
+    if c["status"] not in ("ready_to_schedule", "scheduled", "paused", "validating_list"):
+        raise HTTPException(status_code=409, detail=f"programmation impossible depuis « {c['status']} »")
+    snap = envoi.preflight(campaign_id, acteur)
+    if not snap.get("ok"):
+        raise HTTPException(status_code=409, detail="contrôles avant envoi bloqués : " + ", ".join(
+            x["libelle"] for x in snap["controles"] if x["bloquant"] and not x["ok"]))
+    if quand is None:
+        try:
+            return {**envoi.autoriser(campaign_id, acteur), "immediat": True}
+        except ErreurDefinitive as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
+    pg.ecrire("""UPDATE campaigns SET status = 'scheduled', scheduled_at = %(q)s, updated_at = now()
+                  WHERE id = %(c)s""", {"q": quand, "c": campaign_id})
+    _audit(campaign_id, acteur, "sending.scheduled", f"Envoi programmé le {quand.isoformat()}")
+    return {"ok": True, "scheduled_at": quand.isoformat()}
+
+
+@router.post("/campaigns/{campaign_id}/deplanifier")
+def deplanifier(campaign_id: str, request: Request):
+    acteur = _superadmin(request)
+    c = _campagne(campaign_id)
+    if c["status"] != "scheduled":
+        raise HTTPException(status_code=409, detail="aucun envoi programmé")
+    en_validation = pg.valeur("""SELECT count(*) FROM validation_batches WHERE campaign_id = %(c)s
+                                   AND status IN ('pending','running','failed')""", {"c": campaign_id})
+    pg.ecrire("""UPDATE campaigns SET status = %(s)s, scheduled_at = NULL, updated_at = now()
+                  WHERE id = %(c)s""",
+              {"s": "validating_list" if en_validation else "ready_to_schedule", "c": campaign_id})
+    _audit(campaign_id, acteur, "sending.unscheduled", "Programmation annulée")
+    return {"ok": True}
+
+
+# ── Contrôle du message ──────────────────────────────────────────────────────
+
+@router.post("/campaigns/{campaign_id}/html/analyse")
+async def analyser_html(campaign_id: str, request: Request):
+    """Analyse complète d'un HTML importé : corrections sûres + problèmes restants.
+    N'enregistre RIEN : l'écran montre la carte, puis enregistre `html_corrige`."""
+    _superadmin(request)
+    c = _campagne(campaign_id)
+    b = await request.json()
+    profil = envoi.profil_defaut() if not c["sender_profile_id"] else pg.ligne(
+        "SELECT * FROM sender_profiles WHERE id = %(p)s", {"p": c["sender_profile_id"]})
+    import asyncio
+    return await asyncio.to_thread(
+        controle_html.analyser, b.get("html") or "",
+        objet=b.get("objet") if b.get("objet") is not None else (c["subject"] or ""),
+        preheader=b.get("preheader") if b.get("preheader") is not None else (c["preheader"] or ""),
+        expediteur=profil or {}, url_miroir=desinscription.url_miroir(campaign_id),
+        tester_liens=b.get("tester_liens", True))
+
+
+@public_router.get("/vue", response_class=HTMLResponse)
+def page_miroir(c: str = ""):
+    """« Voir la version en ligne » : le message tel qu'envoyé, sans le pied personnel."""
+    cid = desinscription.lire_jeton_miroir(c)
+    camp = pg.ligne("SELECT html_storage_key FROM campaigns WHERE id = %(c)s", {"c": cid}) if cid else None
+    if not camp or not camp["html_storage_key"]:
+        return HTMLResponse(_PAGE.format(titre="Message introuvable",
+                                         texte="Ce lien n'est pas ou plus valide."), status_code=404)
+    return HTMLResponse(stockage.lire(camp["html_storage_key"]).decode("utf-8", "replace"),
+                        headers={"X-Robots-Tag": "noindex"})
+
+
+@router.get("/domaines")
+def lister_domaines(request: Request):
+    """Sous-domaines déclarés chez Sweego ; `cheffer` = celui qu'utilise le cold email."""
+    _superadmin(request)
+    try:
+        doms = sweego.domaines(force=True)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"Sweego injoignable : {str(e)[:150]}") from e
+    cheffer = sweego._env("SWEEGO_DOMAIN", "")
+    return {"domaines": [{**d, "cheffer": d["domain"] == cheffer} for d in doms]}
+
+
+@router.get("/campaigns/{campaign_id}/sweego/champs")
+def champs_sweego(campaign_id: str, request: Request):
+    """La requête exacte qu'enverrait un vrai mail, contrôlée champ par champ contre la
+    doc Sweego (Body parameters). Rien n'est envoyé."""
+    _superadmin(request)
+    c = _campagne(campaign_id)
+    profil = envoi.profil_defaut() if not c["sender_profile_id"] else pg.ligne(
+        "SELECT * FROM sender_profiles WHERE id = %(p)s", {"p": c["sender_profile_id"]})
+    exp = envoi.expediteur(c, profil)
+    if not exp:
+        return {"champs": [], "erreur": "expéditeur non configuré"}
+    essai = sweego.envoyer_un(destinataire="destinataire@example.com", subject=c["subject"] or "",
+                              html_str="<p>…</p>" if c["html_storage_key"] else "", texte="…",
+                              expediteur={**exp, "_corps_seulement": True},
+                              campagne=f"mm-{campaign_id}", tags=[envoi.etiquette(campaign_id)])
+    corps = essai.get("corps")
+    if not corps:   # refusé par le contrôle : on reconstruit pour montrer QUELS champs
+        from copy import deepcopy
+        corps = {"channel": "email", "provider": "sweego", "campaign-type": exp["campaign_type"],
+                 "campaign-id": f"mm-{campaign_id}", "campaign-tags": [envoi.etiquette(campaign_id)],
+                 "subject": c["subject"] or "", "from": {"email": exp["from_email"], "name": exp["from_name"]},
+                 "recipients": [{"email": "destinataire@example.com"}],
+                 "message-html": "<p>…</p>" if c["html_storage_key"] else "", "message-txt": "…",
+                 "force_inline_style": True, "dry-run": False}
+        if exp.get("reply_to"):
+            corps["reply-to"] = {"email": exp["reply_to"]}
+    try:
+        verifies = sweego.domaines_verifies()
+    except Exception:  # noqa: BLE001
+        verifies = None
+    return {"champs": sweego.valider_corps(corps, verifies), "from": exp["from_email"],
+            "domaines": c["sending_domains"] or []}
+
+
+@router.post("/campaigns/{campaign_id}/redaction/proposer")
+async def proposer_redaction(campaign_id: str, request: Request):
+    """Objet (+2 variantes), pré-en-tête et version texte proposés à partir du HTML.
+    Rien n'est enregistré : l'écran propose, l'utilisateur garde ou modifie."""
+    acteur = _superadmin(request)
+    c = _campagne(campaign_id)
+    b = await request.json()
+    html = b.get("html") or (stockage.lire(c["html_storage_key"]).decode("utf-8", "replace")
+                             if c["html_storage_key"] else "")
+    if not html.strip():
+        raise HTTPException(status_code=422, detail="importez d'abord le message HTML")
+    exp = envoi.expediteur(c, envoi.profil_defaut())
+    import asyncio
+    try:
+        r = await asyncio.to_thread(redaction.proposer, html,
+                                    expediteur=f"{exp['from_name']} <{exp['from_email']}>" if exp else "",
+                                    objet_actuel=c["subject"] or "")
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"proposition impossible : {str(e)[:200]}") from e
+    _audit(campaign_id, acteur, "message.proposal", "Objet, pré-en-tête et version texte proposés",
+           {"modele": r.get("modele"), "jetons": r.get("usage")})
+    return r
+
+
+# ── Clics ────────────────────────────────────────────────────────────────────
+
+@router.get("/campaigns/{campaign_id}/clics")
+def clics_campagne(campaign_id: str, request: Request, robots: bool = False):
+    _superadmin(request)
+    _campagne(campaign_id)
+    clics.traiter()                         # ce qui vient d'arriver, sans attendre le worker
+    lignes = clics.lignes_export(campaign_id, inclure_robots=robots)
+    detail = pg.lignes("""SELECT k.clicked_at, r.email_normalized AS email, k.url, k.type_lien, k.ip,
+                                 k.user_agent, k.verdict, k.raisons, k.secondes_depuis_envoi
+                            FROM clicks k LEFT JOIN recipients r ON r.id = k.recipient_id
+                           WHERE k.campaign_id = %(c)s ORDER BY k.clicked_at DESC LIMIT 500""", {"c": campaign_id})
+    return {"synthese": clics.synthese(campaign_id), "destinataires": lignes, "detail": detail}
+
+
+@router.get("/campaigns/{campaign_id}/clics.csv")
+def clics_csv(campaign_id: str, request: Request, robots: bool = False):
+    acteur = _superadmin(request)
+    _campagne(campaign_id)
+    _audit(campaign_id, acteur, "export.clicks", "Export des clics téléchargé" + (" (avec robots)" if robots else ""))
+    return Response(clics.csv_clics(campaign_id, robots), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="clics-{campaign_id[:8]}.csv"'})
+
+
+@router.post("/campaigns/{campaign_id}/clics/envoyer")
+async def clics_envoyer(campaign_id: str, request: Request):
+    """Envoie à une adresse un lien de téléchargement signé, valable 7 jours."""
+    acteur = _superadmin(request)
+    c = _campagne(campaign_id)
+    b = await request.json()
+    dest = (b.get("email") or "").strip().lower()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", dest):
+        raise HTTPException(status_code=422, detail="adresse invalide")
+    lien = (f"{desinscription.BASE_PUBLIQUE}/api/public/mass-mailing/export?t="
+            f"{clics.jeton_export(campaign_id, bool(b.get('robots')))}")
+    exp = envoi.expediteur(c, envoi.profil_defaut())
+    html = (f"<p>Bonjour,</p><p>L'export des clics de la campagne « {c['internal_name']} » est prêt.</p>"
+            f'<p><a href="{lien}">Télécharger le fichier (CSV)</a></p>'
+            "<p>Le lien est valable 7 jours. Seuls les clics humains sont inclus"
+            + (", robots compris avec la raison de leur exclusion" if b.get("robots") else "") + ".</p>")
+    r = sweego.envoyer_un(destinataire=dest, subject=f"Export des clics — {c['internal_name']}",
+                          html_str=html, texte=f"Export des clics : {lien} (valable 7 jours)",
+                          expediteur={**exp, "campaign_type": "market"}, campagne="mm-export", tags=["mm-export"])
+    if not r.get("ok"):
+        raise HTTPException(status_code=502, detail=r.get("erreur"))
+    _audit(campaign_id, acteur, "export.clicks_sent", f"Lien d'export des clics envoyé à {adresses.masquer(dest)}")
+    return {"ok": True}
+
+
+@router.get("/reglages/clics")
+def regles_clics(request: Request):
+    _superadmin(request)
+    return clics.regles()
+
+
+@router.put("/reglages/clics")
+async def maj_regles_clics(request: Request):
+    acteur = _superadmin(request)
+    b = await request.json()
+    actuelles = clics.regles()
+    for k in ("piege_actif", "proxy_sweego", "user_agent_vide"):
+        if k in b:
+            actuelles[k] = bool(b[k])
+    for k, lo, hi in (("piege_fenetre_s", 0, 3600), ("delai_min_s", 0, 3600), ("rafale_liens", 2, 50), ("rafale_fenetre_s", 1, 600)):
+        if k in b:
+            actuelles[k] = max(lo, min(hi, int(b[k])))
+    if "sans_ouverture" in b and b["sans_ouverture"] in ("suspect", "humain"):
+        actuelles["sans_ouverture"] = b["sans_ouverture"]
+    if "user_agents_robots" in b:
+        actuelles["user_agents_robots"] = [str(x).strip().lower() for x in b["user_agents_robots"] if str(x).strip()][:200]
+    if "ips_robots" in b:
+        import ipaddress
+        ips = []
+        for x in b["ips_robots"]:
+            try:
+                ips.append(str(ipaddress.ip_network(str(x).strip(), strict=False)))
+            except ValueError:
+                raise HTTPException(status_code=422, detail=f"IP ou plage invalide : {x}")
+        actuelles["ips_robots"] = ips
+    pg.ecrire("UPDATE settings SET click_rules = %(r)s::jsonb, updated_at = now(), updated_by = %(a)s",
+              {"r": json.dumps(actuelles), "a": acteur})
+    # Les règles changent : on reclasse les campagnes qui ont des clics.
+    for x in pg.lignes("SELECT DISTINCT campaign_id FROM clicks"):
+        clics.classer(str(x["campaign_id"]))
+    return actuelles
+
+
+@public_router.get("/p")
+def piege(t: str = ""):
+    """Cible du lien piège : ne fait rien, sinon exister (un robot l'a suivi)."""
+    return Response(status_code=204)
+
+
+@public_router.get("/export")
+def export_public(t: str = ""):
+    j = clics.lire_jeton_export(t)
+    if not j:
+        return HTMLResponse(_PAGE.format(titre="Lien expiré", texte="Ce lien d'export n'est plus valide."), status_code=410)
+    cid, robots = j
+    return Response(clics.csv_clics(cid, robots), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="clics-{cid[:8]}.csv"'})
+
+
+@router.post("/campaigns/{campaign_id}/html/corriger")
+async def corriger_html(campaign_id: str, request: Request):
+    """Applique une correction proposée par la carte d'analyse (liens vides, expressions
+    à risque, texte caché). Renvoie le HTML corrigé ; l'écran relance l'analyse."""
+    _superadmin(request)
+    _campagne(campaign_id)
+    b = await request.json()
+    if b.get("action") not in ("liens_vides", "mots_spam", "texte_cache"):
+        raise HTTPException(status_code=422, detail="action inconnue")
+    html, info = controle_html.corriger(b.get("html") or "", b["action"], b.get("params") or {})
+    return {"html": html, "info": info}
+
+
+@router.put("/profil-expediteur")
+async def maj_profil_expediteur(request: Request):
+    """Raison sociale et adresse postale du pied de message (profil par défaut)."""
+    acteur = _superadmin(request)
+    b = await request.json()
+    adresse = (b.get("adresse_postale") or "").strip()[:300]
+    if len(adresse) < 10:
+        raise HTTPException(status_code=422, detail="adresse postale trop courte")
+    p = envoi.profil_defaut()
+    if not p:
+        raise HTTPException(status_code=409, detail="aucun profil expéditeur par défaut")
+    pg.ecrire("""UPDATE sender_profiles SET raison_sociale = %(r)s, adresse_postale = %(a)s, updated_at = now()
+                  WHERE id = %(i)s""", {"r": (b.get("raison_sociale") or "").strip()[:200] or None, "a": adresse, "i": p["id"]})
+    return {"ok": True, "par": acteur}
+
+
+# ── Page de rappel (consentement) — Camille, 2026-09-26 ──────────────────────
+# Réglages dans l'étape Planification ; page publique sur le modèle de la page de
+# consentement SMS de LeClientRoi ; chaque réponse horodatée, preuve CNIL publique.
+from infra import rappel as rappel_mod  # noqa: E402
+from fastapi.responses import RedirectResponse  # noqa: E402
+
+
+def _html_campagne(c: dict) -> str:
+    return stockage.lire(c["html_storage_key"]).decode("utf-8", "replace") if c.get("html_storage_key") else ""
+
+
+def _config_rappel(c: dict) -> dict:
+    base = rappel_mod.config_par_defaut(c, _html_campagne(c))
+    return {**base, **(c.get("rappel") or {})}
+
+
+def _version_rappel(campaign_id: str, config: dict) -> str:
+    """La version figée du formulaire pour ces réglages (créée au premier besoin)."""
+    emp = rappel_mod.empreinte(config)
+    pg.ecrire("""INSERT INTO formulaires_rappel (campaign_id, empreinte, config, texte_consentement, html)
+                 VALUES (%(c)s, %(e)s, %(cfg)s::jsonb, %(t)s, %(h)s)
+                 ON CONFLICT (campaign_id, empreinte) DO NOTHING""",
+              {"c": campaign_id, "e": emp, "t": rappel_mod.texte_consentement(config),
+               "cfg": json.dumps({k: v for k, v in config.items() if k != "email_responsable"}, ensure_ascii=False),
+               "h": rappel_mod.rendre_page(config)})
+    return str(pg.valeur("SELECT id FROM formulaires_rappel WHERE campaign_id = %(c)s AND empreinte = %(e)s",
+                         {"c": campaign_id, "e": emp}))
+
+
+@router.get("/campaigns/{campaign_id}/rappel")
+def lire_rappel(campaign_id: str, request: Request):
+    _superadmin(request)
+    c = _campagne(campaign_id)
+    config = _config_rappel(c)
+    versions = pg.lignes("""SELECT id::text, created_at FROM formulaires_rappel
+                             WHERE campaign_id = %(c)s ORDER BY created_at DESC""", {"c": campaign_id})
+    return {"config": config, "enregistre": c.get("rappel") is not None,
+            "apercu": rappel_mod.url(campaign_id, 0, config.get("redirection") or ""),
+            "versions": [{**v, "url": rappel_mod.url_formulaire(v["id"])} for v in versions]}
+
+
+@router.put("/campaigns/{campaign_id}/rappel")
+async def enregistrer_rappel(campaign_id: str, request: Request):
+    acteur = _superadmin(request)
+    c = _campagne(campaign_id)
+    if c["status"] in ("completed", "completed_with_warnings", "cancelled", "archived"):
+        raise HTTPException(status_code=409, detail="campagne terminée : la page ne se modifie plus")
+    try:
+        config = rappel_mod.nettoyer_config(await request.json(), _config_rappel(c))
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    # Les liens du message changent de destination : les contrôles avant envoi sont à refaire.
+    pg.ecrire("UPDATE campaigns SET rappel = %(r)s::jsonb, preflight_snapshot = NULL, updated_at = now() WHERE id = %(c)s",
+              {"c": campaign_id, "r": json.dumps(config, ensure_ascii=False)})
+    version = _version_rappel(campaign_id, config) if config["actif"] else None
+    _audit(campaign_id, acteur, "rappel.updated",
+           "Page de rappel " + ("activée" if config["actif"] else "désactivée"), {"version": version})
+    return {"ok": True, "config": config, "version": version}
+
+
+@router.get("/campaigns/{campaign_id}/rappels")
+def lister_rappels(campaign_id: str, request: Request, tests: bool = False):
+    _superadmin(request)
+    _campagne(campaign_id)
+    lignes = pg.lignes("""SELECT r.id, r.action, r.email, r.telephone, r.consentement, r.created_at,
+                                 r.notifie_a, r.notifie_at, r.notification_erreur, r.test, r.ip,
+                                 r.formulaire_id::text
+                            FROM rappels r WHERE r.campaign_id = %(c)s AND r.action <> 'visite'
+                             AND (%(t)s OR NOT r.test) ORDER BY r.created_at DESC LIMIT 2000""",
+                       {"c": campaign_id, "t": tests})
+    compte = pg.ligne("""SELECT count(*) FILTER (WHERE action = 'visite') visites,
+                                count(DISTINCT COALESCE(recipient_id::text, email)) FILTER (WHERE action = 'visite') visiteurs,
+                                count(*) FILTER (WHERE action = 'accepte') acceptes,
+                                count(*) FILTER (WHERE action = 'refuse') refus
+                           FROM rappels WHERE campaign_id = %(c)s AND (%(t)s OR NOT test)""",
+                      {"c": campaign_id, "t": tests})
+    for x in lignes:
+        x["preuve"] = rappel_mod.url_formulaire(x["formulaire_id"]) if x["formulaire_id"] else None
+    return {"rappels": lignes, "compte": compte}
+
+
+@router.get("/campaigns/{campaign_id}/rappels.csv")
+def exporter_rappels(campaign_id: str, request: Request):
+    _superadmin(request)
+    c = _campagne(campaign_id)
+    import csv
+    import io
+    lignes = pg.lignes("""SELECT created_at, action, email, telephone, consentement, texte_consentement,
+                                 ip, formulaire_id::text
+                            FROM rappels WHERE campaign_id = %(c)s AND action <> 'visite' AND NOT test
+                           ORDER BY created_at""", {"c": campaign_id})
+    f = io.StringIO()
+    w = csv.writer(f, delimiter=";")
+    w.writerow(["horodatage_utc", "reponse", "email", "telephone", "consentement", "texte_accepte",
+                "ip", "formulaire_lu"])
+    for x in lignes:
+        w.writerow([x["created_at"].isoformat(), "oui" if x["action"] == "accepte" else "non", x["email"],
+                    x["telephone"] or "", "oui" if x["consentement"] else "non", x["texte_consentement"] or "",
+                    x["ip"] or "", rappel_mod.url_formulaire(x["formulaire_id"]) if x["formulaire_id"] else ""])
+    nom = re.sub(r"[^A-Za-z0-9_-]+", "-", c["internal_name"])[:40]
+    return Response("﻿" + f.getvalue(), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="rappels-{nom}.csv"'})
+
+
+def _ip(request: Request) -> str:
+    h = request.headers
+    return (h.get("cf-connecting-ip") or h.get("x-real-ip")
+            or (h.get("x-forwarded-for") or "").split(",")[0].strip()
+            or (request.client.host if request.client else ""))
+
+
+def _contexte_rappel(t: str):
+    """(campagne, config, destinataire, email, destination) d'un jeton — ou None."""
+    lu = rappel_mod.lire_jeton(t)
+    if not lu:
+        return None
+    cid, rid, dest = lu
+    c = pg.ligne("SELECT * FROM campaigns WHERE id = %(c)s", {"c": cid})
+    if not c:
+        return None
+    email = pg.valeur("SELECT email_normalized FROM recipients WHERE id = %(r)s AND campaign_id = %(c)s",
+                      {"r": rid, "c": cid}) if rid else None
+    return c, _config_rappel(c), (rid or None), email, dest
+
+
+@public_router.get("/rappel", response_class=HTMLResponse)
+def page_rappel(request: Request, t: str = ""):
+    ctx = _contexte_rappel(t)
+    if not ctx:
+        return HTMLResponse(_PAGE.format(titre="Lien invalide", texte="Ce lien n'est pas ou plus valide."), status_code=400)
+    c, config, rid, email, dest = ctx
+    if not config.get("actif"):
+        return RedirectResponse(dest or config.get("redirection") or "https://leclientroi.com", status_code=302)
+    version = _version_rappel(str(c["id"]), config)
+    pg.ecrire("""INSERT INTO rappels (campaign_id, recipient_id, formulaire_id, action, email, url_destination,
+                                      ip, user_agent, test)
+                 VALUES (%(c)s, %(r)s, %(v)s, 'visite', %(e)s, %(d)s, %(ip)s, %(ua)s, %(test)s)""",
+              {"c": c["id"], "r": rid, "v": version, "e": email, "d": dest, "ip": _ip(request),
+               "ua": (request.headers.get("user-agent") or "")[:500], "test": rid is None})
+    return rappel_mod.rendre_page(config, t=t, email=email or "", destination=dest)
+
+
+@public_router.post("/rappel", response_class=HTMLResponse)
+async def repondre_rappel(request: Request):
+    form = await request.form()
+    t = str(form.get("t") or "")
+    ctx = _contexte_rappel(t)
+    if not ctx:
+        return HTMLResponse(_PAGE.format(titre="Lien invalide", texte="Ce lien n'est pas ou plus valide."), status_code=400)
+    c, config, rid, email_connu, dest = ctx
+    cible = dest or config.get("redirection") or "https://leclientroi.com"
+    if not config.get("actif"):
+        return RedirectResponse(cible, status_code=303)
+    action = "accepte" if form.get("action") == "accepte" else "refuse"
+    email = email_connu or adresses_mod.normaliser(str(form.get("email") or ""))
+    version = _version_rappel(str(c["id"]), config)
+    commun = {"c": c["id"], "r": rid, "v": version, "d": dest, "ip": _ip(request),
+              "ua": (request.headers.get("user-agent") or "")[:500], "test": rid is None}
+    if action == "refuse":
+        pg.ecrire("""INSERT INTO rappels (campaign_id, recipient_id, formulaire_id, action, email, consentement,
+                                          url_destination, ip, user_agent, test)
+                     VALUES (%(c)s, %(r)s, %(v)s, 'refuse', %(e)s, false, %(d)s, %(ip)s, %(ua)s, %(test)s)""",
+                  {**commun, "e": email or None})
+        return RedirectResponse(cible, status_code=303)
+
+    tel_saisi = str(form.get("telephone") or "")
+    tel = rappel_mod.normaliser_telephone(tel_saisi)
+    erreur = ("Indiquez un email valide." if not (email and adresses_mod.syntaxe_valide(email))
+              else "Indiquez un numéro de téléphone valide (ex. 06 12 34 56 78)." if not tel
+              else "Cochez la case pour accepter d'être recontacté(e)." if form.get("consent") != "1" else "")
+    if erreur:
+        return HTMLResponse(rappel_mod.rendre_page(config, t=t, email=email_connu or "", destination=dest,
+                                                   erreur=erreur, telephone=tel_saisi), status_code=422)
+    texte = rappel_mod.texte_consentement(config)
+    rid_ligne = pg.valeur("""INSERT INTO rappels (campaign_id, recipient_id, formulaire_id, action, email, telephone,
+                                                  consentement, texte_consentement, url_destination, ip, user_agent, test)
+                             VALUES (%(c)s, %(r)s, %(v)s, 'accepte', %(e)s, %(tel)s, true, %(txt)s, %(d)s,
+                                     %(ip)s, %(ua)s, %(test)s)
+                             RETURNING id""", {**commun, "e": email, "tel": tel, "txt": texte})
+    # Email au responsable du call center : UN mail, UN destinataire.
+    resp = config.get("email_responsable")
+    if resp:
+        quand = pg.valeur("SELECT to_char(created_at AT TIME ZONE 'Europe/Paris', 'DD/MM/YYYY à HH24:MI:SS') FROM rappels WHERE id = %(i)s", {"i": rid_ligne})
+        objet, h, txt = rappel_mod.notification(config, c["internal_name"] + (" (TEST)" if rid is None else ""),
+                                                email, tel, quand, rappel_mod.url_formulaire(version))
+        profil = pg.ligne("SELECT * FROM sender_profiles WHERE id = %(p)s", {"p": c["sender_profile_id"]}) \
+            if c.get("sender_profile_id") else envoi.profil_defaut()
+        exp = envoi.expediteur(c, profil)
+        r = sweego.envoyer_un(destinataire=resp, subject=objet, html_str=h, texte=txt,
+                              expediteur={**exp, "campaign_type": "transac", "reply_to": None},
+                              campagne="mm-rappel", tags=["mm-rappel"]) if exp else {"ok": False, "erreur": "expéditeur non configuré"}
+        pg.ecrire("""UPDATE rappels SET notifie_a = %(a)s, notifie_at = CASE WHEN %(ok)s THEN now() END,
+                                        notification_erreur = %(err)s WHERE id = %(i)s""",
+                  {"a": resp, "ok": bool(r.get("ok")), "err": None if r.get("ok") else str(r.get("erreur"))[:300], "i": rid_ligne})
+    return RedirectResponse(cible, status_code=303)
+
+
+@public_router.get("/rappel/formulaire/{formulaire_id}", response_class=HTMLResponse)
+def formulaire_archive(formulaire_id: str):
+    """La version exacte du formulaire qu'un prospect a lue — publique, pour la CNIL."""
+    if not re.fullmatch(r"[0-9a-f-]{36}", formulaire_id or ""):
+        return HTMLResponse(_PAGE.format(titre="Formulaire introuvable", texte=""), status_code=404)
+    f = pg.ligne("""SELECT config, to_char(created_at AT TIME ZONE 'Europe/Paris', 'DD/MM/YYYY à HH24:MI') AS le
+                      FROM formulaires_rappel WHERE id = %(i)s""", {"i": formulaire_id})
+    if not f:
+        return HTMLResponse(_PAGE.format(titre="Formulaire introuvable", texte=""), status_code=404)
+    return rappel_mod.rendre_page(f["config"], archive=f"Version archivée du formulaire, en ligne depuis le {f['le']} (heure de Paris). Référence {formulaire_id}.")
+
+
+@router.get("/campaigns/{campaign_id}/rappel/rendu")
+def rendu_rappel(campaign_id: str, request: Request):
+    """Le HTML de la page de rappel pour l'aperçu de l'étape Planification. Lecture seule :
+    passer par le lien public compterait une visite."""
+    _superadmin(request)
+    c = _campagne(campaign_id)
+    config = _config_rappel(c)
+    return {"actif": bool(config.get("actif")),
+            "html": rappel_mod.rendre_page(config, email="prospect@exemple.fr",
+                                           destination=config.get("redirection") or "")}

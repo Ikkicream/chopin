@@ -5,8 +5,9 @@ Mass campaigns via Sweego (https://api.sweego.io) — canal séparé d'Emelia (c
 - Envoi : POST /send, provider="email", campaign-type="market"|"transac".
   Pour une newsletter sans perso on retire les {{tokens}} (clean_html_for_sweego).
   Pour un envoi personnalisé, passer les champs extra dans chaque recipient object.
-- Domaine autorisé (vérifié) : leclientroi.com UNIQUEMENT. news.leclientroi.email ne marche PAS
-  (Sweego accepte l'envoi mais l'email part dans le vide — pas de swg.news.leclientroi.email).
+- Domaines vérifiés chez Sweego (API /clients/{uuid}/domains, 2026-09-25) : leclientroi.com,
+  news.leclientroi.email, news.leclientroi.app. L'ancienne mention « news.leclientroi.email ne
+  marche PAS » était périmée : 3 149 livrés / 762 ouverts sur 7 jours au 2026-09-25.
 - Désinscription : gérée nativement par Sweego (header List-Unsubscribe 1-clic).
 - Stats : POST /stats/msp {channel:"email"} → délivrabilité par MSP (gmail/microsoft/yahoo_eu…).
 """

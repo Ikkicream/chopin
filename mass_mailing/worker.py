@@ -23,7 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from infra import pg  # noqa: E402
-from jobs import analyze_csv, envoi, file, validation  # noqa: E402
+from jobs import analyze_csv, clics, envoi, file, validation  # noqa: E402
 from jobs.file import ErreurDefinitive  # noqa: E402
 
 EXECUTEURS = {analyze_csv.JOB_TYPE: analyze_csv.executer, **validation.EXECUTEURS,
@@ -48,6 +48,29 @@ def _battement(etat: str, job: dict | None = None) -> None:
         _log(f"battement impossible : {e}")
 
 
+def _liberer_jobs_de_workers_morts() -> int:
+    """Un redémarrage (déploiement, plantage) laisse le job en cours marqué `running` :
+    on le rend à la file dès que son worker n'existe plus, sans attendre le délai de
+    sécurité. La reprise ne revérifie que ce qui n'a pas de verdict : pas de double coût."""
+    import os
+    n = 0
+    for j in pg.lignes("SELECT id, locked_by FROM jobs WHERE status = 'running'"):
+        hote, _, pid = (j["locked_by"] or "").rpartition(":")
+        if hote != socket.gethostname() or not pid.isdigit() or f"{hote}:{pid}" == IDENTITE:
+            continue
+        try:
+            os.kill(int(pid), 0)          # le processus existe encore : on n'y touche pas
+            continue
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            continue
+        n += pg.ecrire("""UPDATE jobs SET status = 'pending', locked_at = NULL, locked_by = NULL,
+                                 last_error = COALESCE(last_error, '') || ' [repris : worker arrêté]'
+                           WHERE id = %(i)s AND status = 'running'""", {"i": j["id"]})
+    return n
+
+
 def _stop(*_):
     global _arret
     _arret = True
@@ -58,12 +81,19 @@ def boucle() -> None:
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     _log(f"worker démarré ({IDENTITE}), types : {', '.join(EXECUTEURS)}")
+    try:
+        n = _liberer_jobs_de_workers_morts()
+        if n:
+            _log(f"{n} job(s) d'un worker arrêté repris")
+    except Exception as e:  # noqa: BLE001
+        _log(f"reprise impossible : {e}")
     dernier_menage = 0.0
+    dernier_clics = 0.0
     while not _arret:
         _battement("attente")
         if time.time() - dernier_menage > 300:
             try:
-                n = file.liberer_orphelins(minutes=180)
+                n = file.liberer_orphelins(minutes=180) + _liberer_jobs_de_workers_morts()
                 if n:
                     _log(f"{n} job(s) orphelin(s) rendu(s) à la file")
                 pg.ecrire("DELETE FROM workers WHERE seen_at < now() - interval '1 day'")
@@ -71,6 +101,19 @@ def boucle() -> None:
                 _log(f"ménage impossible : {e}")
             dernier_menage = time.time()
 
+        if time.time() - dernier_clics > 30:
+            try:
+                n = clics.traiter()
+                if n:
+                    _log(f"{n} événement(s) Sweego traité(s) (clics)")
+            except Exception as e:  # noqa: BLE001
+                _log(f"clics non traités : {e}")
+            dernier_clics = time.time()
+        try:
+            for cid in envoi.declencher_programmations():
+                _log(f"campagne {cid} : départ programmé déclenché")
+        except Exception as e:  # noqa: BLE001
+            _log(f"programmations illisibles : {e}")
         try:
             job = file.tirer(list(EXECUTEURS))
         except Exception as e:  # noqa: BLE001

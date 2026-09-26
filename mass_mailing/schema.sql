@@ -403,3 +403,100 @@ CREATE TABLE IF NOT EXISTS workers (
     started_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
     info                    JSONB
 );
+
+
+-- Mentions du pied de message (consigne 2026-09-25) : raison sociale et adresse
+-- postale de l'expéditeur. Recommandées en prospection, exigées par CAN-SPAM.
+ALTER TABLE sender_profiles ADD COLUMN IF NOT EXISTS raison_sociale TEXT;
+ALTER TABLE sender_profiles ADD COLUMN IF NOT EXISTS adresse_postale TEXT;
+
+
+-- Expéditeur choisi à la configuration du message (consigne 2026-09-25) : le `from`
+-- n'est plus imposé par un profil. Plusieurs sous-domaines possibles : un destinataire
+-- est toujours servi par le même (répartition stable par empreinte de son adresse).
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS from_name TEXT;
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS from_local TEXT;
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS reply_to TEXT;
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS sending_domains TEXT[];
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS campaign_type TEXT NOT NULL DEFAULT 'market';
+ALTER TABLE campaigns DROP CONSTRAINT IF EXISTS campaigns_campaign_type_check;
+ALTER TABLE campaigns ADD CONSTRAINT campaigns_campaign_type_check CHECK (campaign_type IN ('market','newsletter'));
+
+
+-- ── Clics (consigne Camille 2026-09-25) ──────────────────────────────────────
+-- Source : webhook Sweego `email_clicked` (URL, IP, navigateur) — les logs Sweego ne
+-- donnent que la date. Chaque clic est classé humain / robot / suspect avec ses
+-- raisons ; seuls les humains sortent vers les clients.
+CREATE TABLE IF NOT EXISTS clicks (
+    id                      BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    event_id                TEXT        NOT NULL UNIQUE,          -- dédoublonnage Sweego
+    campaign_id             UUID        NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+    recipient_id            BIGINT      REFERENCES recipients(id) ON DELETE CASCADE,
+    swg_uid                 TEXT,
+    url                     TEXT,
+    type_lien               TEXT        NOT NULL DEFAULT 'contenu'
+                            CHECK (type_lien IN ('contenu','piege','desinscription','miroir')),
+    ip                      TEXT,
+    user_agent              TEXT,
+    proxy_sweego            BOOLEAN,
+    clicked_at              TIMESTAMPTZ NOT NULL,
+    secondes_depuis_envoi   INT,
+    verdict                 TEXT        NOT NULL DEFAULT 'humain'
+                            CHECK (verdict IN ('humain','robot','suspect')),
+    raisons                 TEXT[]      NOT NULL DEFAULT '{}',
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS clicks_campagne_idx ON clicks (campaign_id, verdict, clicked_at);
+CREATE INDEX IF NOT EXISTS clicks_destinataire_idx ON clicks (recipient_id, clicked_at);
+
+-- Règles anti-robots, réglables à l'écran.
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS click_rules JSONB NOT NULL DEFAULT '{
+    "piege_actif": true, "piege_fenetre_s": 120,
+    "delai_min_s": 15,
+    "rafale_liens": 3, "rafale_fenetre_s": 10,
+    "proxy_sweego": true, "user_agent_vide": true,
+    "user_agents_robots": ["bot","crawler","spider","python","curl","wget","go-http","java/","okhttp","headless","phantom","preview","scanner","safelinks","mimecast","barracuda","proofpoint","urldefense","symantec","trendmicro","fortinet","sophos","forcepoint","cisco","zscaler","googleimageproxy","yahoomailproxy","microsoft office protection","appengine"],
+    "sans_ouverture": "suspect",
+    "ips_robots": []
+}'::jsonb;
+
+-- ── Page de rappel (consentement) — Camille, 2026-09-26 ─────────────────────
+-- Les liens du message mènent à une page qui demande au prospect s'il veut être
+-- rappelé (téléphone + case de consentement), puis le renvoie vers le site.
+-- Réglages de la page, par campagne (logo, annonceur, texte, redirection, responsable).
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS rappel JSONB;
+
+-- Chaque version du formulaire, figée et publique : la preuve de ce que le prospect a
+-- lu au moment où il a consenti (CNIL). Une version = une empreinte des réglages.
+CREATE TABLE IF NOT EXISTS formulaires_rappel (
+    id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    campaign_id             UUID        NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+    empreinte               TEXT        NOT NULL,
+    config                  JSONB       NOT NULL,
+    texte_consentement      TEXT        NOT NULL,
+    html                    TEXT        NOT NULL,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (campaign_id, empreinte)
+);
+
+-- Tout ce qui se passe sur la page, horodaté : visite, oui (avec consentement), non.
+CREATE TABLE IF NOT EXISTS rappels (
+    id                      BIGSERIAL PRIMARY KEY,
+    campaign_id             UUID        NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+    recipient_id            BIGINT      REFERENCES recipients(id) ON DELETE SET NULL,
+    formulaire_id           UUID        REFERENCES formulaires_rappel(id),
+    action                  TEXT        NOT NULL CHECK (action IN ('visite','accepte','refuse')),
+    email                   TEXT,
+    telephone               TEXT,
+    consentement            BOOLEAN,
+    texte_consentement      TEXT,
+    url_destination         TEXT,
+    ip                      TEXT,
+    user_agent              TEXT,
+    test                    BOOLEAN     NOT NULL DEFAULT false,   -- BAT / aperçu
+    notifie_a               TEXT,
+    notifie_at              TIMESTAMPTZ,
+    notification_erreur     TEXT,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS rappels_campagne_idx ON rappels (campaign_id, action, created_at);
