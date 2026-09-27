@@ -505,3 +505,94 @@ CREATE INDEX IF NOT EXISTS rappels_campagne_idx ON rappels (campaign_id, action,
 -- de domaines de Camille (infra/domaines.py). En B2C, les adresses d'organisation sont écartées.
 ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS audience TEXT CHECK (audience IN ('b2c', 'b2b'));
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS domain_rules JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+-- 2026-09-27 : score anti-robot PAR DESTINATAIRE, en calcul parallèle (jobs/score_clics.py).
+-- N'influence ni clicks.verdict ni les exports clients tant qu'on n'a pas basculé.
+CREATE TABLE IF NOT EXISTS click_scores (
+    campaign_id     UUID        NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+    recipient_id    BIGINT      NOT NULL REFERENCES recipients(id) ON DELETE CASCADE,
+    score           INT         NOT NULL,
+    statut          TEXT        NOT NULL CHECK (statut IN ('security_scan','bot_suspected','unknown','human_likely','human_confirmed')),
+    raisons         TEXT[]      NOT NULL DEFAULT '{}',
+    version_regles  TEXT        NOT NULL,
+    calcule_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (campaign_id, recipient_id)
+);
+
+-- 2026-09-27 : page « préférences » derrière le badge « Email envoyé par la technologie Cheffer »
+-- (lien piège VISIBLE). Pression marketing par adresse + journal de la page (dont robots perdus).
+CREATE TABLE IF NOT EXISTS preferences (
+    email_hash      TEXT        PRIMARY KEY,
+    mode            TEXT        NOT NULL CHECK (mode IN ('mensuel', 'pause')),
+    jusqu_a         TIMESTAMPTZ,                       -- fin de la pause (mode 'pause')
+    source          TEXT        NOT NULL DEFAULT 'page_preferences',
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS preferences_evenements (
+    id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    campaign_id     UUID        REFERENCES campaigns(id) ON DELETE CASCADE,
+    recipient_id    BIGINT      REFERENCES recipients(id) ON DELETE CASCADE,
+    action          TEXT        NOT NULL CHECK (action IN ('visite', 'mensuel', 'pause', 'desinscription', 'robot_perdu')),
+    motif           TEXT,                              -- pourquoi un envoi a été classé robot
+    ip              TEXT,
+    user_agent      TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS preferences_evenements_camp_idx ON preferences_evenements (campaign_id, recipient_id, created_at);
+
+-- 2026-09-27 : compteur local des appels HetrixTools v1/v2 (2 000/mois en gratuit).
+CREATE TABLE IF NOT EXISTS hetrix_quota (mois TEXT PRIMARY KEY, appels INT NOT NULL DEFAULT 0);
+
+-- 2026-09-27 : pilotage adaptatif de délivrabilité (skill pilotage-delivrabilite, jobs/capacite.py).
+CREATE TABLE IF NOT EXISTS smtp_reponses (
+    event_id        TEXT        PRIMARY KEY,
+    webhook_id      BIGINT,
+    at              TIMESTAMPTZ NOT NULL,
+    campaign_id     UUID,
+    email_hash      TEXT,
+    sending_ip      TEXT,
+    identite        TEXT,                    -- domaine d'identité (domain_from / DKIM)
+    flux            TEXT,                    -- campaign_type : market, newsletter, transac…
+    groupe          TEXT        NOT NULL,    -- messagerie destinataire (gmail, microsoft…)
+    domaine_dest    TEXT,
+    mx              TEXT,
+    zone_sweego     TEXT,
+    etat            TEXT        NOT NULL,    -- accepted / deferred / hard_bounce
+    code            INT,
+    code_etendu     TEXT,
+    categorie       TEXT        NOT NULL,
+    reponse         TEXT
+);
+CREATE INDEX IF NOT EXISTS smtp_reponses_file_idx ON smtp_reponses (sending_ip, identite, flux, groupe, at);
+CREATE TABLE IF NOT EXISTS capacite_files (
+    cle                     TEXT        PRIMARY KEY,
+    sending_ip              TEXT        NOT NULL,
+    identite                TEXT        NOT NULL,
+    flux                    TEXT        NOT NULL,
+    groupe                  TEXT        NOT NULL,
+    etat                    TEXT        NOT NULL DEFAULT 'warming',
+    debit_heure             NUMERIC     NOT NULL,
+    plafond_jour            INT         NOT NULL,
+    capacite_apprise_heure  INT         NOT NULL DEFAULT 0,
+    jour_chauffe            INT         NOT NULL DEFAULT 0,
+    derniere_hausse         DATE,
+    pause_jusqu_a           TIMESTAMPTZ,
+    metriques               JSONB       NOT NULL DEFAULT '{}'::jsonb,
+    maj                     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS capacite_decisions (
+    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    cle         TEXT        NOT NULL,
+    at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    decision    TEXT        NOT NULL,        -- augmenter / maintenir / reduire / suspendre / reprendre / creer
+    etat        TEXT        NOT NULL,
+    ancien      NUMERIC,
+    nouveau     NUMERIC,
+    motif       TEXT,
+    confiance   TEXT,
+    hypothese   BOOLEAN     NOT NULL DEFAULT true,
+    metriques   JSONB,
+    texte       TEXT
+);
+CREATE INDEX IF NOT EXISTS capacite_decisions_cle_idx ON capacite_decisions (cle, at DESC);
+ALTER TABLE capacite_files ADD COLUMN IF NOT EXISTS dernier_reduit TIMESTAMPTZ;

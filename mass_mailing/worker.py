@@ -23,7 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from infra import pg  # noqa: E402
-from jobs import analyze_csv, clics, envoi, file, validation  # noqa: E402
+from jobs import analyze_csv, capacite, clics, envoi, file, routage, score_clics, validation  # noqa: E402
 from jobs.file import ErreurDefinitive  # noqa: E402
 
 EXECUTEURS = {analyze_csv.JOB_TYPE: analyze_csv.executer, **validation.EXECUTEURS,
@@ -89,6 +89,9 @@ def boucle() -> None:
         _log(f"reprise impossible : {e}")
     dernier_menage = 0.0
     dernier_clics = 0.0
+    dernier_score = 0.0
+    dernier_capacite = 0.0
+    dernier_routage = 0.0
     derniere_synchro = 0.0
     while not _arret:
         _battement("attente")
@@ -110,6 +113,33 @@ def boucle() -> None:
             except Exception as e:  # noqa: BLE001
                 _log(f"clics non traités : {e}")
             dernier_clics = time.time()
+        if time.time() - dernier_routage > 60:
+            # Agent de routage (jobs/routage.py) : vagues horaires par messagerie, 8h-22h.
+            try:
+                for r in routage.tour():
+                    _log(f"routage : {r.get('campaign_id', '')[:8]} {({k: v for k, v in r.items() if k != 'plan'})}")
+            except Exception as e:  # noqa: BLE001
+                _log(f"routage en erreur : {e}")
+            dernier_routage = time.time()
+        if time.time() - dernier_capacite > 900:
+            # Pilotage adaptatif (jobs/capacite.py) : apprend la capacité par file (IP + identité +
+            # flux + messagerie) à partir des réponses SMTP. Conseil seulement : n'envoie rien.
+            try:
+                r = capacite.tourner()
+                if r.get("ingeres") or r.get("suppressions_corrigees"):
+                    _log(f"capacité : {r}")
+            except Exception as e:  # noqa: BLE001
+                _log(f"capacité non évaluée : {e}")
+            dernier_capacite = time.time()
+        if time.time() - dernier_score > 300:
+            # Score anti-robot en DOUBLE CALCUL (jobs/score_clics.py) : n'écrit que click_scores.
+            try:
+                n = score_clics.recalculer_recents()
+                if n:
+                    _log(f"score anti-robot recalculé pour {n} campagne(s)")
+            except Exception as e:  # noqa: BLE001
+                _log(f"score anti-robot non calculé : {e}")
+            dernier_score = time.time()
         if time.time() - derniere_synchro > envoi.SYNCHRO_TOUTES_LES_S:
             try:
                 n = envoi.synchroniser_recentes()

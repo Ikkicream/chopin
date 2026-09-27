@@ -27,7 +27,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from infra import controle_html, desinscription, domaines, harmonisation, pg, rappel, stockage, sweego  # noqa: E402
+from infra import controle_html, desinscription, domaines, harmonisation, pg, preferences, rappel, stockage, sweego  # noqa: E402
 from jobs import clics, file  # noqa: E402
 from jobs.file import ErreurDefinitive  # noqa: E402
 
@@ -127,6 +127,22 @@ def preflight(campaign_id: str, acteur: str) -> dict:
     ajoute("domaines", bool(doms) and (verifies is None or all(d in verifies for d in doms)),
            "Sous-domaine(s) vérifié(s) chez Sweego : " + (", ".join(doms) or "aucun")
            + ("" if verifies is not None else " (liste Sweego illisible)"))
+    # Réputation d'envoi (Camille, 27/09) : IP Sweego et domaine(s) d'envoi absents des listes
+    # noires, d'après HetrixTools. Listé → BLOQUANT ; non vérifiable → avertissement.
+    try:
+        from infra import hetrix
+        rep = hetrix.reputation_envoi(doms)
+    except Exception as e:  # noqa: BLE001
+        rep = {"verifie": False, "ok": None, "raison": str(e)[:120], "elements": []}
+    listees = [x for x in rep["elements"] if x["etat"] == "listee"]
+    if listees:
+        ajoute("reputation", False, "Réputation d'envoi : " + ", ".join(
+            f"{x['cible']} listé sur {', '.join(l['rbl'] for l in x['listes']) or 'une liste noire'}" for x in listees))
+    elif rep["verifie"]:
+        ajoute("reputation", True, "Réputation d'envoi : " + ", ".join(
+            f"{x['role']} {x['cible']} propre" for x in rep["elements"]) + " (HetrixTools)")
+    else:
+        ajoute("reputation", False, f"Réputation d'envoi non vérifiée ({rep.get('raison') or 'HetrixTools'})", bloquant=False)
     ajoute("cible", eligibles > 0 or en_validation > 0,
            f"{eligibles} destinataire(s) éligible(s)"
            + (f", {en_validation} lot(s) encore en validation" if en_validation else ""))
@@ -279,6 +295,8 @@ def envoyer_lot(job: dict, *, envoyeur=sweego.envoyer_un) -> dict:
             pg.ecrire("""UPDATE recipients SET send_status = 'skipped', eligibility_status = 'excluded',
                                 eligibility_reason = 'hors_cible_b2c', updated_at = now()
                           WHERE id = ANY(%(i)s) AND send_status = 'queued'""", {"i": pros})
+    # Pression marketing choisie sur la page de préférences (pause, 1 email par mois).
+    preferences.filtre_envoi(sb_id)
     dest = pg.lignes("""SELECT id, email_normalized, email_hash FROM recipients
                          WHERE sending_batch_id = %(s)s AND send_status = 'queued' ORDER BY id""",
                      {"s": sb_id})
@@ -309,7 +327,8 @@ def envoyer_lot(job: dict, *, envoyeur=sweego.envoyer_un) -> dict:
             corps_html = clics.ajouter_piege(corps_html, d["id"])
         r = envoyeur(destinataire=d["email_normalized"], subject=sb["subject"],
                      html_str=corps_html,
-                     texte=texte + desinscription.texte_pied(d["id"]), expediteur=exp,
+                     texte=texte + desinscription.texte_pied(d["id"]) + (clics.texte_piege(d["id"]) if piege else ""),
+                     expediteur=exp,
                      campagne=f"mm-{cid}", tags=[tag],
                      url_desinscription=desinscription.url(d["id"]))
         # Écrit tout de suite : si le worker meurt en route, on sait qui est parti.
@@ -418,6 +437,18 @@ def synchroniser(campaign_id: str) -> dict:
               "t": x.get("email_last_update") or datetime.now(timezone.utc),
               "l": st in livres, "o": ouvert_h, "k": st == "clicked-human",
               "b": st == "undelivered", "px": st in ("opened-proxy", "clicked-proxy") and not ouvert_h})
+    # Heure d'ouverture = premier événement d'ouverture/clic non-proxy reçu par webhook (27/09) :
+    # `email_last_update` des logs n'est que l'heure de la dernière mise à jour (souvent la livraison).
+    pg.ecrire("""
+        UPDATE recipients r SET opened_at = w.premier, updated_at = now()
+          FROM (SELECT email_hash, min((raw_payload->>'timestamp')::timestamptz) AS premier
+                  FROM webhook_events
+                 WHERE campaign_id = %(c)s AND event_type IN ('email_opened', 'email_clicked')
+                   AND COALESCE(raw_payload->'open'->>'proxy', raw_payload->'click'->>'proxy', 'false') <> 'true'
+                 GROUP BY email_hash) w
+         WHERE r.campaign_id = %(c)s AND r.email_hash = w.email_hash AND r.opened_at IS NOT NULL
+           AND r.opened_at IS DISTINCT FROM w.premier
+    """, {"c": campaign_id})
     # Rebond définitif ou plainte : l'adresse entre dans la liste de suppression, pour
     # toutes les campagnes (le webhook Cheffer ignore les campagnes « mm-… »).
     for x in logs:

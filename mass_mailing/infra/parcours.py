@@ -73,6 +73,22 @@ def calculer(campaign_id: str) -> dict:
          WHERE v.campaign_id = %(c)s AND NOT v.test AND v.action = 'visite'
            AND v.recipient_id IN (SELECT recipient_id FROM clicks WHERE campaign_id = %(c)s
                                    GROUP BY 1 HAVING bool_and(verdict = 'robot'))""", {"c": campaign_id})
+    # Fin du parcours (Camille, 27/09) : Livrés → Ouverts / Non ouverts / Désabonnés → Clics.
+    # Partition exacte des livrés : désabonné d'abord ; sinon « ouvert » s'il a ouvert (hors
+    # destinataires robots) OU cliqué pour de vrai ; sinon « non ouvert ». Clics = ouverts humains
+    # qui ont cliqué.
+    fin = pg.ligne("""
+        WITH d AS (
+            SELECT r.unsubscribed_at IS NOT NULL AS desabonne,
+                   EXISTS (SELECT 1 FROM clicks k WHERE k.recipient_id = r.id AND k.verdict = 'humain') AS clic_humain,
+                   (r.opened_at IS NOT NULL AND NOT EXISTS
+                       (SELECT 1 FROM clicks k WHERE k.recipient_id = r.id AND k.verdict = 'robot')) AS ouverture
+              FROM recipients r WHERE r.target_version_id = %(t)s AND r.delivered_at IS NOT NULL)
+        SELECT count(*) FILTER (WHERE desabonne) AS desabonnes,
+               count(*) FILTER (WHERE NOT desabonne AND (ouverture OR clic_humain)) AS ouverts,
+               count(*) FILTER (WHERE NOT desabonne AND NOT ouverture AND NOT clic_humain) AS non_ouverts,
+               count(*) FILTER (WHERE NOT desabonne AND clic_humain) AS clics
+          FROM d""", {"t": c["target_version_id"]})
     rappel_actif = bool(pg.valeur("SELECT (rappel->>'actif')::boolean FROM campaigns WHERE id = %(c)s",
                                   {"c": campaign_id}))
 
@@ -99,5 +115,7 @@ def calculer(campaign_id: str) -> dict:
             "rappel_actif": rappel_actif,
             "visites": max(0, _n(rap["visites"]) - _n(visites_robots)), "visites_robots": _n(visites_robots),
             "oui": _n(rap["oui"]), "desinscriptions": _n(r["desinscriptions"]),
+            "fin": {"ouverts": _n(fin["ouverts"]), "non_ouverts": _n(fin["non_ouverts"]),
+                    "desabonnes": _n(fin["desabonnes"]), "clics": _n(fin["clics"])},
         },
     }

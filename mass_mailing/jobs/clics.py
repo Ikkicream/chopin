@@ -70,13 +70,24 @@ def url_piege(recipient_id: int) -> str:
     return f"{desinscription.BASE_PUBLIQUE}{CHEMIN_PIEGE}?t={desinscription.jeton(recipient_id)}"
 
 
+BADGE_TEXTE = "Email envoyé par la technologie Cheffer"
+
+
 def ajouter_piege(html: str, recipient_id: int) -> str:
-    """Lien invisible en fin de message : 1 px, transparent, hors tabulation, masqué aux
-    lecteurs d'écran. Un humain ne peut pas le cliquer ; un robot qui suit tout, si."""
-    lien = (f'<a href="{url_piege(recipient_id)}" aria-hidden="true" tabindex="-1" '
-            'style="font-size:1px;line-height:1px;color:transparent;text-decoration:none">&#8203;</a>')
+    """Badge VISIBLE en fin de message (Camille, 27/09/2026) : « ✉ Email envoyé par la
+    technologie Cheffer ». Remplace l'ancien lien invisible de 1 px (contenu caché = mauvais pour
+    la délivrabilité). Un humain ne clique presque jamais dessus ; un scanner qui suit tous les
+    liens, si. Il mène à la page de préférences (/p : opt-down, pièges anti-robot)."""
+    lien = (f'<div style="margin:18px 0 6px;text-align:center;font-family:Arial,sans-serif;font-size:11px;'
+            f'line-height:1.4;color:#9a9aa3"><a href="{url_piege(recipient_id)}" '
+            'style="color:#9a9aa3;text-decoration:none">&#9993;&nbsp;Email envoyé par la technologie '
+            '<span style="text-decoration:underline">Cheffer</span></a></div>')
     i = html.lower().rfind("</body>")
     return html[:i] + lien + html[i:] if i >= 0 else html + lien
+
+
+def texte_piege(recipient_id: int) -> str:
+    return f"\n{BADGE_TEXTE} : {url_piege(recipient_id)}\n"
 
 
 # ── Classification ───────────────────────────────────────────────────────────
@@ -158,14 +169,21 @@ def classer(campaign_id: str) -> dict:
     for k in clics:
         par_dest.setdefault(k["recipient_id"], []).append(k)
     compte = {"humain": 0, "robot": 0, "suspect": 0}
+    from jobs import score_clics
+    bal = score_clics.balayages_campagne(campaign_id)   # balayage d'antispam multi-destinataires (27/09)
     for _, liste in par_dest.items():
         pieges = [k["clicked_at"] for k in liste if k["type_lien"] == "piege"]
         for k in liste:
             raisons, verdict = [], "humain"
-            if k["type_lien"] == "piege":
-                raisons.append("lien piège invisible")
-            if R.get("piege_actif", True) and any(abs((k["clicked_at"] - p).total_seconds()) <= R.get("piege_fenetre_s", 120) for p in pieges):
-                if k["type_lien"] != "piege":
+            if k["type_lien"] == "piege" and len({x["url"] for x in liste}) >= 3:
+                raisons.append("badge Cheffer suivi avec d'autres liens")
+            fen_p = R.get("piege_fenetre_s", 120)
+            if any(abs((k["clicked_at"] - p).total_seconds()) <= fen_p for p in pieges) and k["type_lien"] != "piege":
+                # Badge VISIBLE depuis le 27/09 : il faut au moins 2 AUTRES liens dans la même
+                # fenêtre pour classer la visite en robot (un humain curieux ne clique que lui).
+                autres = {x["url"] for x in liste if x["type_lien"] != "piege"
+                          and any(abs((x["clicked_at"] - p).total_seconds()) <= fen_p for p in pieges)}
+                if len(autres) >= 2:
                     raisons.append("même visite que le lien piège")
             if R.get("proxy_sweego", True) and k["proxy_sweego"]:
                 raisons.append("marqué proxy par Sweego")
@@ -176,6 +194,8 @@ def classer(campaign_id: str) -> dict:
                        and abs((x["clicked_at"] - k["clicked_at"]).total_seconds()) <= fen}
             if len(voisins) >= R.get("rafale_liens", 3):
                 raisons.append(f"{len(voisins)} liens cliqués en {fen} s (rafale)")
+            if k["id"] in bal:
+                raisons.append("balayage antispam : plusieurs destinataires de la même messagerie en quelques secondes")
             ua = (k["user_agent"] or "").lower()
             if not ua and R.get("user_agent_vide", True):
                 raisons.append("navigateur absent")

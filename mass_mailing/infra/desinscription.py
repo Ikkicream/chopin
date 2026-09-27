@@ -108,7 +108,7 @@ def pied_de_mail(html: str, recipient_id: int, expediteur_nom: str, *,
     pied = (
         '<div style="margin-top:32px;padding-top:12px;border-top:1px solid #e5e5e5;'
         'font-family:Arial,sans-serif;font-size:12px;line-height:1.5;color:#888;text-align:center">'
-        f'Vous recevez ce message à votre adresse professionnelle de la part de {qui}.'
+        f'Vous recevez ce message de la part de {qui}.'
         f'{ligne_adresse}<br>'
         f'<a href="{url(recipient_id)}" data-url-type="unsub" style="color:#888">'
         'Se désinscrire</a></div>'

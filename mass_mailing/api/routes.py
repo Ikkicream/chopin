@@ -34,7 +34,7 @@ from infra import adresses as adresses_mod  # noqa: E402
 from jobs import analyze_csv, clics, envoi, file, validation  # noqa: E402
 from jobs.file import ErreurDefinitive  # noqa: E402
 from infra import controle_html, desinscription, domaines, harmonisation, parcours, redaction  # noqa: E402
-from fastapi.responses import HTMLResponse, Response  # noqa: E402
+from fastapi.responses import JSONResponse, HTMLResponse, Response  # noqa: E402
 
 router = APIRouter(prefix="/api/mass-mailing", tags=["mass-mailing"])
 # Sans session : le lien de désinscription est cliqué depuis une boîte mail.
@@ -145,6 +145,7 @@ def liste(request: Request, archives: bool = False):
                (SELECT COALESCE(sum(eligible_count), 0) FROM validation_batches v
                  WHERE v.campaign_id = c.id) AS eligibles,
                st.envoyes, st.livres, st.ouverts, st.cliques, st.rebonds, st.ouvertures_uniques, st.plaintes,
+               st.debut_envoi, st.fin_envoi, c.scheduled_at,
                ev.summary AS derniere_activite, ev.created_at AS derniere_activite_le
           FROM campaigns c
           LEFT JOIN LATERAL (
@@ -153,6 +154,8 @@ def liste(request: Request, archives: bool = False):
                       count(*) FILTER (WHERE r.opened_at IS NOT NULL) AS ouverts,
                       count(*) FILTER (WHERE r.clicked_at IS NOT NULL) AS cliques,
                       count(*) FILTER (WHERE r.bounced_at IS NOT NULL) AS rebonds,
+                      -- Colonnes Début / Fin du tableau (Camille, 27/09) : premier et dernier mail parti.
+                      min(r.submitted_at) AS debut_envoi, max(r.submitted_at) AS fin_envoi,
                       -- Mini-carte « Webmails » : ouvertures uniques hors robots, plaintes.
                       count(*) FILTER (WHERE r.send_status IN ('submitted','delivered','bounced') AND (r.opened_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM clicks k WHERE k.recipient_id = r.id
                                                                      AND k.verdict = 'robot'))) AS ouvertures_uniques,
@@ -612,9 +615,16 @@ def envoyer_bat(campaign_id: str, request: Request, corps: dict):
             # Comme l'envoi réel ; destinataire 0 = réponses marquées « test ».
             corps_html = rappel_mod.envelopper_liens(corps_html, campaign_id, 0, (c.get("rappel") or {}).get("redirection") or "",
                                                      email=e)
+        # Aligné sur l'envoi réel (27/09) : badge Cheffer (lien piège visible), lignes du pied en
+        # version texte, en-tête List-Unsubscribe one-click. Destinataire 0 = liens de test.
+        piege = bool(clics.regles().get("piege_actif", True))
+        if piege:
+            corps_html = clics.ajouter_piege(corps_html, 0)
         r = sweego.envoyer_un(destinataire=e, subject=c["subject"],
                               html_str=corps_html,
-                              texte=texte, expediteur=exp, campagne="mm-bat", tags=["mm-bat"])
+                              texte=texte + desinscription.texte_pied(0) + (clics.texte_piege(0) if piege else ""),
+                              expediteur=exp, campagne="mm-bat", tags=["mm-bat"],
+                              url_desinscription=desinscription.url(0))
         resultats.append({"adresse": e, "ok": bool(r.get("ok")), "erreur": r.get("erreur"),
                           "de": exp["from_email"]})
     _audit(campaign_id, acteur, "bat.sent",
@@ -673,6 +683,8 @@ def _desinscrire(t: str) -> tuple[bool, str]:
     rid = desinscription.lire_jeton(t)
     if rid is None:
         return False, "Ce lien de désinscription n'est pas valide."
+    if rid == 0:
+        return True, ""          # lien d'un BAT (destinataire 0) : aucun effet, on peut tout essayer
     r = pg.ligne("SELECT id, campaign_id, email_hash, email_normalized FROM recipients WHERE id = %(i)s",
                  {"i": rid})
     if not r:
@@ -919,6 +931,162 @@ async def clics_envoyer(campaign_id: str, request: Request):
     return {"ok": True}
 
 
+# ── Surveillance HetrixTools (27/09) : badges de la page d'accueil + CRUD des moniteurs ──
+
+def _hetrix(fn, *args):
+    from infra import hetrix
+    try:
+        return fn(*args)
+    except hetrix.ErreurHetrix as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+@router.get("/campaigns/{campaign_id}/reputation")
+def reputation_campagne(campaign_id: str, request: Request):
+    """Badge « Réputation d'envoi » : IP Sweego + domaine(s) d'envoi de la campagne vs listes noires."""
+    _superadmin(request)
+    c = _campagne(campaign_id)
+    from infra import hetrix
+    doms = c.get("sending_domains") or []
+    if not doms:
+        exp = envoi.expediteur(c, envoi.profil_defaut())
+        doms = [exp["from_email"].split("@")[1]] if exp else []
+    return hetrix.reputation_envoi(doms)
+
+
+@router.get("/campaigns/{campaign_id}/routage")
+def routage_campagne(campaign_id: str, request: Request):
+    """Bloc « Routage intelligent » de la fiche : vagues, réserve par messagerie, prochaine vague."""
+    _superadmin(request)
+    _campagne(campaign_id)
+    from jobs import routage
+    return routage.etat(campaign_id)
+
+
+@router.get("/capacite")
+def capacite_envoi(request: Request):
+    """Onglet « Capacité » : max/jour et max/heure APPRIS par IP d'envoi et par messagerie
+    (skill pilotage-delivrabilite, jobs/capacite.py)."""
+    _superadmin(request)
+    from jobs import capacite
+    return capacite.tableau()
+
+
+@router.get("/capacite/decisions")
+def capacite_decisions(request: Request, cle: str = "", limite: int = 20):
+    _superadmin(request)
+    return {"decisions": pg.lignes("""SELECT at, decision, etat, ancien, nouveau, motif, confiance, texte
+                                        FROM capacite_decisions WHERE cle = %(c)s ORDER BY at DESC LIMIT %(l)s""",
+                                   {"c": cle, "l": max(1, min(100, limite))})}
+
+
+@router.get("/surveillance")
+def surveillance(request: Request):
+    _superadmin(request)
+    from infra import hetrix
+    return _hetrix(hetrix.resume)
+
+
+@router.get("/surveillance/uptime/{monitor_id}")
+def surveillance_detail(monitor_id: str, request: Request):
+    _superadmin(request)
+    from infra import hetrix
+    if not re.fullmatch(r"[A-Za-z0-9]{8,64}", monitor_id):
+        raise HTTPException(status_code=422, detail="identifiant de moniteur invalide")
+    return _hetrix(hetrix.detail_uptime, monitor_id)
+
+
+def _corps_site(b: dict) -> tuple[str, str, str, str]:
+    nom = re.sub(r"[^A-Za-z0-9 .\-]", "", (b.get("nom") or "").strip())[:60]
+    url = (b.get("url") or "").strip()
+    if not nom or not re.fullmatch(r"https?://[^\s]{4,500}", url):
+        raise HTTPException(status_code=422, detail="nom (lettres, chiffres, espaces, points, tirets) et URL http(s) requis")
+    codes = (b.get("codes") or "200").strip()
+    if not re.fullmatch(r"\d{3}(,\d{3})*", codes):
+        raise HTTPException(status_code=422, detail="codes HTTP : ex. 200 ou 200,301")
+    return nom, url, (b.get("mot_cle") or "").strip()[:128], codes
+
+
+@router.post("/surveillance/uptime")
+async def surveillance_ajouter(request: Request):
+    acteur = _superadmin(request)
+    from infra import hetrix
+    nom, url, mot, codes = _corps_site(await request.json())
+    r = _hetrix(hetrix.ajouter_site, nom, url, mot, codes)
+    _audit_global(acteur, "surveillance.ajout", f"Moniteur « {nom} » ajouté ({url})")
+    return r
+
+
+@router.put("/surveillance/uptime/{monitor_id}")
+async def surveillance_modifier(monitor_id: str, request: Request):
+    acteur = _superadmin(request)
+    from infra import hetrix
+    nom, url, mot, codes = _corps_site(await request.json())
+    r = _hetrix(hetrix.modifier_site, monitor_id, nom, url, mot, codes)
+    _audit_global(acteur, "surveillance.modification", f"Moniteur « {nom} » modifié")
+    return r
+
+
+@router.delete("/surveillance/uptime/{monitor_id}")
+def surveillance_supprimer(monitor_id: str, request: Request):
+    acteur = _superadmin(request)
+    from infra import hetrix
+    r = _hetrix(hetrix.supprimer_uptime, monitor_id)
+    _audit_global(acteur, "surveillance.suppression", f"Moniteur {monitor_id} supprimé")
+    return r
+
+
+@router.post("/surveillance/blacklist")
+async def surveillance_blacklist_ajouter(request: Request):
+    acteur = _superadmin(request)
+    from infra import hetrix
+    b = await request.json()
+    cible = (b.get("cible") or "").strip().lower()
+    if not re.fullmatch(r"[a-z0-9.\-]{3,253}|\d{1,3}(\.\d{1,3}){3}", cible):
+        raise HTTPException(status_code=422, detail="cible : un nom de domaine ou une adresse IPv4")
+    r = _hetrix(hetrix.ajouter_blacklist, cible, (b.get("libelle") or "").strip()[:60])
+    _audit_global(acteur, "surveillance.blacklist", f"Surveillance liste noire ajoutée : {cible}")
+    return r
+
+
+@router.delete("/surveillance/blacklist/{cible}")
+def surveillance_blacklist_supprimer(cible: str, request: Request):
+    acteur = _superadmin(request)
+    from infra import hetrix
+    r = _hetrix(hetrix.supprimer_blacklist, cible)
+    _audit_global(acteur, "surveillance.blacklist", f"Surveillance liste noire retirée : {cible}")
+    return r
+
+
+def _audit_global(acteur: str, evenement: str, resume: str) -> None:
+    """Journal hors campagne (la table d'audit exige une campagne) : journal du serveur."""
+    import logging
+    logging.getLogger("mass_mailing").info("%s %s : %s", acteur, evenement, resume)
+
+
+@router.get("/campaigns/{campaign_id}/clics/score")
+def score_clics_campagne(campaign_id: str, request: Request):
+    """Score anti-robot EN TEST (double calcul, jobs/score_clics.py) : comparaison avec l'ancien
+    verdict et détail par destinataire (adresse masquée). N'affecte aucun export client."""
+    _superadmin(request)
+    _campagne(campaign_id)
+    from jobs import score_clics
+    lignes = pg.lignes("""SELECT s.recipient_id, s.score, s.statut, s.raisons, s.version_regles, s.calcule_at,
+                                 r.email_normalized,
+                                 CASE WHEN bool_or(k.verdict = 'humain') THEN 'humain'
+                                      WHEN bool_or(k.verdict = 'suspect') THEN 'suspect'
+                                      WHEN bool_or(k.verdict = 'robot') THEN 'robot' ELSE 'sans clic' END AS ancien
+                            FROM click_scores s JOIN recipients r ON r.id = s.recipient_id
+                            LEFT JOIN clicks k ON k.recipient_id = s.recipient_id AND k.campaign_id = s.campaign_id
+                           WHERE s.campaign_id = %(c)s
+                           GROUP BY s.recipient_id, s.score, s.statut, s.raisons, s.version_regles, s.calcule_at, r.email_normalized
+                           ORDER BY s.score""", {"c": campaign_id})
+    return {"version": score_clics.VERSION,
+            "destinataires": [{"adresse": adresses_mod.masquer(x["email_normalized"]), "score": x["score"],
+                               "statut": x["statut"], "raisons": x["raisons"], "ancien": x["ancien"],
+                               "calcule_at": x["calcule_at"]} for x in lignes]}
+
+
 @router.get("/campaigns/{campaign_id}/webmails")
 def webmails_campagne(campaign_id: str, request: Request):
     """Compteurs PAR DOMAINE destinataire (envoyés, délivrés, ouvertures uniques hors robots,
@@ -1024,10 +1192,54 @@ async def maj_regles_clics(request: Request):
     return actuelles
 
 
-@public_router.get("/p")
-def piege(t: str = ""):
-    """Cible du lien piège : ne fait rien, sinon exister (un robot l'a suivi)."""
-    return Response(status_code=204)
+@public_router.get("/sante/worker")
+def sante_worker():
+    """Surveillé par HetrixTools (mot-clé « worker-ok »). Le worker ne donne signe de vie
+    qu'ENTRE deux jobs (un lot de validation dure ~15 min) : OK s'il s'est manifesté depuis
+    moins de 3 min OU s'il traite un job commencé depuis moins d'une heure."""
+    vu = pg.valeur("SELECT now() - max(seen_at) < interval '3 minutes' FROM workers")
+    occupe = pg.valeur("""SELECT count(*) FROM jobs WHERE status = 'running'
+                           AND started_at > now() - interval '1 hour'""")
+    if vu or occupe:
+        return {"etat": "worker-ok", "occupe": bool(occupe)}
+    return JSONResponse({"etat": "worker-ko"}, status_code=503)
+
+
+@public_router.get("/p", response_class=HTMLResponse)
+def piege(request: Request, t: str = ""):
+    """Cible du badge « ✉ Email envoyé par la technologie Cheffer » (lien piège VISIBLE, 27/09) :
+    note la visite (un scanner suit tous les liens) et affiche la page de préférences. Un GET ne
+    change rien. Jeton invalide : même page neutre, sans formulaire utile (rien à apprendre)."""
+    from infra import preferences
+    ctx = preferences.contexte(t)
+    if not (ctx and ctx.get("test")):
+        preferences.journaliser(ctx, "visite", _ip(request), request.headers.get("user-agent") or "")
+    if not ctx:
+        return HTMLResponse(preferences.merci("Ce lien n’est plus valide."), status_code=200)
+    return HTMLResponse(preferences.page(t, ctx.get("from_name")),
+                        headers={"X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store"})
+
+
+@public_router.post("/p", response_class=HTMLResponse)
+async def piege_formulaire(request: Request, t: str = ""):
+    """Formulaire d'opt-down. N'agit QUE si les preuves humaines sont réunies ; sinon répond
+    « c'est enregistré » sans rien faire (le robot est « perdu ») et journalise le motif."""
+    from infra import preferences
+    form = {k: str(v) for k, v in (await request.form()).items()}
+    t = form.get("t") or t
+    ctx = preferences.contexte(t)
+    ip, ua = _ip(request), request.headers.get("user-agent") or ""
+    motif = "jeton invalide" if not ctx else preferences.verifier_humain(form, t)
+    if ctx and ctx.get("test"):
+        return HTMLResponse(preferences.merci("Aperçu d’un BAT : rien n’est enregistré."))
+    if motif:
+        preferences.journaliser(ctx, "robot_perdu", ip, ua, motif)
+        return HTMLResponse(preferences.merci())
+    preferences.appliquer(ctx, form["choix"])
+    preferences.journaliser(ctx, form["choix"], ip, ua)
+    _audit(str(ctx["campaign_id"]), "destinataire", "preferences",
+           f"Préférence « {preferences.CHOIX[form['choix']]} » pour {adresses_mod.masquer(ctx['email_normalized'])}")
+    return HTMLResponse(preferences.merci())
 
 
 @public_router.get("/export")
