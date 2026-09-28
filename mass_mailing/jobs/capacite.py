@@ -232,7 +232,9 @@ def _metriques(f: dict, depuis: datetime) -> dict:
                        AND groupe = %(g)s AND at > %(d)s""",
                  {"ip": f["sending_ip"], "id": f["identite"], "fx": f["flux"], "g": f["groupe"], "d": depuis})
     m = {k: int(v or 0) for k, v in r.items()}
-    m["plaintes"] = int(pg.valeur("""SELECT count(*) FROM webhook_events w
+    # Plaintes = DESTINATAIRES distincts : Sweego renvoie la même plainte toutes les 15 min avec un
+    # nouvel event_id (28/09 : 1 plainte comptée 7 fois).
+    m["plaintes"] = int(pg.valeur("""SELECT count(DISTINCT lower(w.raw_payload->>'recipient')) FROM webhook_events w
                                       WHERE w.event_type ILIKE '%%complaint%%' AND w.received_at > %(d)s
                                         AND w.raw_payload->>'domain_from' = %(id)s
                                         AND split_part(lower(w.raw_payload->>'recipient'), '@', 2) = ANY(%(doms)s)""",

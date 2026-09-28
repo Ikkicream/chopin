@@ -462,6 +462,19 @@ def synchroniser(campaign_id: str) -> dict:
                            FROM recipients WHERE campaign_id = %(c)s AND sweego_message_id = %(u)s
                          ON CONFLICT DO NOTHING""",
                       {"m": motif, "u": x.get("swg_uid"), "c": campaign_id})
+    # Plainte reçue par WEBHOOK (28/09 : les logs n'avaient pas le drapeau `spam`, la plaignante n'était
+    # ni marquée ni supprimée) : marquage du destinataire + suppression globale, définitive.
+    pg.ecrire("""UPDATE recipients r SET complained_at = COALESCE(r.complained_at, w.t), updated_at = now()
+                   FROM (SELECT email_hash, min((raw_payload->>'timestamp')::timestamptz) AS t FROM webhook_events
+                          WHERE campaign_id = %(c)s AND event_type ILIKE '%%complaint%%' GROUP BY email_hash) w
+                  WHERE r.campaign_id = %(c)s AND r.email_hash = w.email_hash AND r.complained_at IS NULL""",
+              {"c": campaign_id})
+    pg.ecrire("""INSERT INTO suppressions (email_hash, email_normalized, reason, source, scope, metadata)
+                 SELECT r.email_hash, r.email_normalized, 'complaint', 'sweego', 'global',
+                        jsonb_build_object('swg_uid', r.sweego_message_id, 'origine', 'webhook')
+                   FROM recipients r WHERE r.campaign_id = %(c)s AND r.complained_at IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM suppressions s WHERE s.email_hash = r.email_hash AND s.reason = 'complaint')
+                 ON CONFLICT DO NOTHING""", {"c": campaign_id})
     stats = statistiques(campaign_id)
     pg.ecrire("UPDATE campaigns SET stats_snapshot = %(s)s::jsonb WHERE id = %(c)s",
               {"s": json.dumps({**stats, "synchro": datetime.now(timezone.utc).isoformat()}),
