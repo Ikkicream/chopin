@@ -19,11 +19,13 @@ import socket
 import sys
 import time
 import traceback
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from infra import pg  # noqa: E402
-from jobs import analyze_csv, capacite, clics, envoi, file, routage, score_clics, validation  # noqa: E402
+from jobs import analyze_csv, capacite, clics, envoi, file, rebonds, risque_adresses, routage, score_clics, validation  # noqa: E402
 from jobs.file import ErreurDefinitive  # noqa: E402
 
 EXECUTEURS = {analyze_csv.JOB_TYPE: analyze_csv.executer, **validation.EXECUTEURS,
@@ -92,6 +94,8 @@ def boucle() -> None:
     dernier_score = 0.0
     dernier_capacite = 0.0
     dernier_routage = 0.0
+    dernier_rebonds = 0.0
+    jour_risque = None                              # date (Paris) du dernier apprentissage
     derniere_synchro = 0.0
     while not _arret:
         _battement("attente")
@@ -121,6 +125,26 @@ def boucle() -> None:
             except Exception as e:  # noqa: BLE001
                 _log(f"routage en erreur : {e}")
             dernier_routage = time.time()
+        if time.time() - dernier_rebonds > 3600:
+            # Rebonds (jobs/rebonds.py) : relit les échecs Sweego de TOUT le compte (3 derniers jours),
+            # les classe (hard / soft / expéditeur) et alimente la liste noire globale.
+            try:
+                r = rebonds.importer(jours=3)
+                _log(f"rebonds : {r}")
+            except Exception as e:  # noqa: BLE001
+                _log(f"rebonds non importés : {e}")
+            dernier_rebonds = time.time()
+        maintenant_paris = datetime.now(ZoneInfo("Europe/Paris"))
+        if maintenant_paris.hour == 3 and jour_risque != maintenant_paris.date():
+            # Agent « adresses à risque » (jobs/risque_adresses.py) : réapprend chaque nuit à 3 h (heure de
+            # Paris), hors de la fenêtre d'envoi : l'apprentissage relit des mois de logs et bloque la boucle
+            # quelques minutes (revue du 30/09).
+            try:
+                r = risque_adresses.apprendre()
+                _log(f"risque adresses : modèle réappris ({r['n']} adresses, AUC {r['auc']})")
+            except Exception as e:  # noqa: BLE001
+                _log(f"risque adresses non réappris : {e}")
+            jour_risque = maintenant_paris.date()
         if time.time() - dernier_capacite > 900:
             # Pilotage adaptatif (jobs/capacite.py) : apprend la capacité par file (IP + identité +
             # flux + messagerie) à partir des réponses SMTP. Conseil seulement : n'envoie rien.

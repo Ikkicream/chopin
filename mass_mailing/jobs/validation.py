@@ -303,7 +303,7 @@ def finaliser_lot(lot_id: str) -> dict:
         cur.execute("""
             SELECT r.id, r.validation_status,
                    EXISTS (SELECT 1 FROM suppressions s
-                            WHERE s.email_hash = r.email_hash
+                            WHERE s.email_hash = r.email_hash AND """ + pg.SUPPRESSION_ACTIVE.format(t="s") + """
                               AND (s.scope = 'global'
                                    OR (s.scope = 'campaign' AND s.scope_id = r.campaign_id))) AS supprime
               FROM recipients r WHERE r.validation_batch_id = %(l)s

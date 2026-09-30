@@ -3806,6 +3806,16 @@ async def api_track_open(t: str = ""):
     _GIF = (b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04"
             b"\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D"
             b"\x01\x00;")
+    # Le GIF part tout de suite (30/09/2026) : l'enregistrement prenait ~2,3 s et, dans cette
+    # fonction async, bloquait le serveur — donc aussi les redirections de clic des autres.
+    from starlette.background import BackgroundTask
+    return Response(content=_GIF, media_type="image/gif",
+                    headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+                    background=BackgroundTask(_enregistrer_ouverture, t) if t else None)
+
+
+def _enregistrer_ouverture(t: str) -> None:
+    """Effet d'un pixel d'ouverture, hors du chemin de la réponse (voir api_track_open)."""
     if t:
         try:
             sys.path.insert(0, str(BASE_DIR / "scripts"))
@@ -3832,8 +3842,6 @@ async def api_track_open(t: str = ""):
                     print(f"[track][open] différée (base occupée) : {_err}")
         except Exception as _e:
             print(f"[track][open] {_e}")
-    return Response(content=_GIF, media_type="image/gif",
-                    headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
 
 @app.get("/api/sweego/click")
@@ -3858,6 +3866,18 @@ async def api_sweego_click(t: str = "", request: Request = None):
     if dest.startswith("pixel:"):  # token de pixel d'ouverture égaré ici → pas un clic
         return RedirectResponse(fallback, status_code=302)
 
+    # REDIRECTION D'ABORD (30/09/2026) : tout l'enregistrement ci-dessous (engagement,
+    # promotion en lead dans l'acquisition DuckDB, double écriture du pool) prenait 5 à 8 s
+    # AVANT la redirection — le prospect attendait sur une page blanche, et cette fonction
+    # async bloquait le serveur pendant ce temps. Il part maintenant dans une tâche de fond
+    # exécutée juste après l'envoi du 302 (thread de Starlette) : rien n'est perdu.
+    from starlette.background import BackgroundTask
+    return RedirectResponse(dest, status_code=302,
+                            background=BackgroundTask(_enregistrer_clic, email, site, campaign_id, info))
+
+
+def _enregistrer_clic(email: str, site: str, campaign_id: str, info: dict) -> None:
+    """Effets d'un clic de tracking, hors du chemin de la redirection (voir api_sweego_click)."""
     # Table comportementale : clic (implique aussi ouverture), date la plus récente
     if email and "@" in email:
         try:
@@ -3892,8 +3912,6 @@ async def api_sweego_click(t: str = "", request: Request = None):
                 print(f"[sweego_click][pool] {_pe}")
         except Exception as _e:
             print(f"[sweego_click] promote failed: {_e}")
-
-    return RedirectResponse(dest, status_code=302)
 
 
 @app.post("/api/sweego/webhook")

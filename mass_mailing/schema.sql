@@ -596,3 +596,7 @@ CREATE TABLE IF NOT EXISTS capacite_decisions (
 );
 CREATE INDEX IF NOT EXISTS capacite_decisions_cle_idx ON capacite_decisions (cle, at DESC);
 ALTER TABLE capacite_files ADD COLUMN IF NOT EXISTS dernier_reduit TIMESTAMPTZ;
+
+
+-- Revue du 30/09/2026 : la liste des campagnes (entonnoir) relisait toute la table par campagne.
+CREATE INDEX IF NOT EXISTS recipients_campagne_version_idx ON recipients (campaign_id, target_version_id);

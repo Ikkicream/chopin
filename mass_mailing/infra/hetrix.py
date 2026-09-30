@@ -129,7 +129,10 @@ def _blacklist(m: dict) -> dict:
     return {
         "id": m.get("id") or m.get("target"), "nom": m.get("name") or m.get("label") or m.get("target"), "cible": m.get("target"),
         "type": m.get("type"), "listee": bool(listes),
-        "listes": [{"rbl": x.get("rbl"), "retrait": x.get("delist")} for x in listes if isinstance(x, dict)],
+        # Une entrée en texte brut est une liste à part entière (revue du 30/09 : l'ignorer pouvait faire passer
+        # « Spamhaus + UCEPROTECT 3 » pour une simple alerte réseau).
+        "listes": [{"rbl": x.get("rbl"), "retrait": x.get("delist")} if isinstance(x, dict) else {"rbl": str(x), "retrait": None}
+                   for x in listes],
         "dernier_test": m.get("last_check"),
     }
 
@@ -137,6 +140,23 @@ def _blacklist(m: dict) -> dict:
 # IP d'envoi Sweego vue sur 100 % des envois (webhook « delivered », 27/09) : filet si aucun
 # moniteur de liste noire n'est libellé « … IP envoi ».
 IPS_ENVOI_DEFAUT = ("185.255.28.17",)
+
+
+# Listes qui inscrivent un RÉSEAU ENTIER (voisins, hébergeur, ASN), pas notre IP : UCEPROTECT niveau 2
+# (plage) et 3 (tout l'ASN de l'hébergeur de Sweego), retrait payant, ignorées par Gmail, Microsoft,
+# Orange, etc. Seules, elles valent un AVERTISSEMENT, pas un blocage (30/09 : le niveau 3 avait
+# suspendu le routage d'Omoda). Toute autre liste reste bloquante.
+LISTES_RESEAU = ("dnsbl-2.uceprotect.net", "dnsbl-3.uceprotect.net")
+
+
+def etat_moniteur(m: dict | None) -> str:
+    """propre | listee | reseau (listé seulement sur des listes de réseau entier) | non_surveille."""
+    if not m:
+        return "non_surveille"
+    if not m.get("listee"):
+        return "propre"
+    rbl = [str(x.get("rbl") or "").strip().lower().rstrip(".") for x in m.get("listes") or []]
+    return "reseau" if rbl and all(r in LISTES_RESEAU for r in rbl) else "listee"
 
 
 def reputation_envoi(domaines: list[str]) -> dict:
@@ -157,13 +177,17 @@ def reputation_envoi(domaines: list[str]) -> dict:
     elements = []
     for cible, role in [(ip, "IP d'envoi Sweego") for ip in ips] + [(d, "Domaine d'envoi") for d in domaines]:
         m = moniteurs.get(cible)
-        etat = "non_surveille" if not m else ("listee" if m["listee"] else "propre")
+        etat = etat_moniteur(m)
         elements.append({"cible": cible, "role": role, "etat": etat, "listes": (m or {}).get("listes") or [],
                          "dernier_test": (m or {}).get("dernier_test")})
     listees = [e for e in elements if e["etat"] == "listee"]
     non_surv = [e for e in elements if e["etat"] == "non_surveille"]
+    reseau = [e for e in elements if e["etat"] == "reseau"]
+    raisons = ([("non surveillé par HetrixTools : " + ", ".join(e["cible"] for e in non_surv))] if non_surv else []) \
+        + ([("listé seulement sur une liste de réseau entier (UCEPROTECT 2/3, non bloquant) : "
+             + ", ".join(e["cible"] for e in reseau))] if reseau else [])
     return {"verifie": not non_surv, "ok": not listees and not non_surv, "elements": elements,
-            "raison": ("non surveillé par HetrixTools : " + ", ".join(e["cible"] for e in non_surv)) if non_surv else None}
+            "avertissement": bool(reseau), "raison": " ; ".join(raisons) or None}
 
 
 def _float(v):

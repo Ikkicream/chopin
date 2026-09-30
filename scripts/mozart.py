@@ -335,8 +335,12 @@ def _candidats(site: str, declencheur: dict, limite: int = 500) -> list[tuple]:
     d = declencheur.get("data") or {}
     jours = int(d.get("depuis_jours") or 7)
     secteurs = [s for s in (d.get("secteurs") or []) if s]
+    # Filtre géographique optionnel (30/09 : « les agences de Paris ») : liste de codes
+    # département. Absent ou vide = toute la France, comme avant.
+    depts = [str(x).strip() for x in (d.get("depts") or []) if str(x).strip()]
 
     cond_secteur = " AND ct.sectors && %(secteurs)s" if secteurs else ""
+    cond_secteur += " AND ct.dept_code = ANY(%(depts)s)" if depts else ""
     return _q(f"""
         SELECT ct.id, lower(ct.email::text), ct.prenom, ct.nom, ct.societe, ct.city
         FROM contacts ct
@@ -345,7 +349,7 @@ def _candidats(site: str, declencheur: dict, limite: int = 500) -> list[tuple]:
           AND ct.created_at >= now() - make_interval(days => %(j)s){cond_secteur}
         ORDER BY ct.created_at DESC
         LIMIT %(lim)s""",
-        {"site": site, "j": jours, "secteurs": secteurs, "lim": int(limite)})
+        {"site": site, "j": jours, "secteurs": secteurs, "depts": depts, "lim": int(limite)})
 
 
 # ── Ce que les boîtes peuvent RÉELLEMENT absorber ────────────────────────────

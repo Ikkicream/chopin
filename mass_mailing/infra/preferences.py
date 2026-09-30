@@ -138,7 +138,7 @@ def appliquer(ctx: dict, choix: str) -> None:
     if choix == "desinscription":
         pg.ecrire("""INSERT INTO suppressions (email_hash, email_normalized, reason, source, scope, metadata)
                      VALUES (%(h)s, %(e)s, 'unsubscribe', 'page_preferences', 'global', %(m)s::jsonb)
-                     ON CONFLICT DO NOTHING""",
+                     """ + pg.SUPPRESSION_SUR_CONFLIT,
                   {"h": ctx["email_hash"], "e": ctx["email_normalized"],
                    "m": json.dumps({"campaign_id": str(ctx["campaign_id"]), "recipient_id": ctx["id"]})})
         pg.ecrire("UPDATE recipients SET unsubscribed_at = COALESCE(unsubscribed_at, now()), updated_at = now() WHERE id = %(i)s",

@@ -156,3 +156,11 @@ Camille voulait le composant 21st.dev « LegionWebDev/allocation-echarts-sankey-
   `align="left"` OBLIGATOIRE (sinon les petites pertes sont poussées dans la dernière colonne).
   Noms de nœuds = clés ASCII (servent de variables CSS), libellés dans `config`. Données : `parcours` de la fiche.
 - L'ancien `_parcours.tsx` (3 colonnes) n'est plus utilisé.
+
+## 11. Rebonds, liste noire globale, risque d'adresse, entonnoir (30/09/2026)
+
+Documentation technique complète : `references/rebonds-entonnoir-reputation.md`. Le pourquoi et les chiffres : skill `risque-adresses`.
+- `jobs/rebonds.py` (worker, toutes les heures) : échecs Sweego de TOUT le compte → hard / soft / refus liés à l'IP → liste noire globale (`hard_bounce`, `soft_bounce`). **Un refus lié à l'IP n'entre jamais en liste noire.**
+- `jobs/risque_adresses.py` (worker, chaque jour) : probabilité de hard par adresse (Bayes naïf, AUC 0,80) ; conseil seulement.
+- Colonne Performance = **entonnoir** importés → Mailnjoy → autres exclusions → éligibles → envoyés → délivrés (`ENTONNOIR_SQL`).
+- UCEPROTECT niveaux 2/3 = avertissement, **pas** blocage (`hetrix.LISTES_RESEAU`).

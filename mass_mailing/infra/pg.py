@@ -147,3 +147,17 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "sante"
     print(json.dumps(appliquer_schema() if cmd == "migrer" else sante(),
                      ensure_ascii=False, indent=1))
+
+
+# Liste de suppression : une raison plus forte remplace toujours une plus faible, jamais l'inverse
+# (revue du 30/09 : une désinscription ou une plainte arrivée après un soft/hard bounce était perdue
+# par ON CONFLICT DO NOTHING). Rang : plainte > désinscription = manuel > hard > fournisseur = import > soft.
+_RANG = ("CASE {t}.reason WHEN 'complaint' THEN 5 WHEN 'unsubscribe' THEN 4 WHEN 'manual' THEN 4 "
+         "WHEN 'hard_bounce' THEN 3 WHEN 'provider' THEN 2 WHEN 'import' THEN 2 ELSE 1 END")
+SUPPRESSION_SUR_CONFLIT = (
+    "ON CONFLICT (email_hash, scope, COALESCE(scope_id, '00000000-0000-0000-0000-000000000000'::uuid)) "
+    "DO UPDATE SET reason = EXCLUDED.reason, source = EXCLUDED.source, occurred_at = EXCLUDED.occurred_at, "
+    "metadata = COALESCE(suppressions.metadata, '{}'::jsonb) || COALESCE(EXCLUDED.metadata, '{}'::jsonb) "
+    f"WHERE {_RANG.format(t='suppressions')} < {_RANG.format(t='EXCLUDED')}")
+# Un soft bounce (boîte pleine, inactive) est une quarantaine, pas un bannissement : ignoré après 60 jours.
+SUPPRESSION_ACTIVE = "NOT ({t}.reason = 'soft_bounce' AND {t}.occurred_at < now() - interval '60 days')"

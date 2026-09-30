@@ -120,22 +120,98 @@ def serie(request: Request, jours: int = 30):
              o AS (SELECT (opened_at AT TIME ZONE 'Europe/Paris')::date AS jour, count(*) n FROM recipients
                     WHERE opened_at IS NOT NULL GROUP BY 1),
              c AS (SELECT (clicked_at AT TIME ZONE 'Europe/Paris')::date AS jour, count(*) n FROM recipients
-                    WHERE clicked_at IS NOT NULL GROUP BY 1)
+                    WHERE clicked_at IS NOT NULL GROUP BY 1),
+             -- Rebonds de MASS EMAIL (jobs/rebonds.py, classés par nous, pas l'étiquette Sweego).
+             b AS (SELECT (at AT TIME ZONE 'Europe/Paris')::date AS jour,
+                          count(DISTINCT email_hash) FILTER (WHERE famille = 'hard') hard,
+                          count(DISTINCT email_hash) FILTER (WHERE famille = 'soft') soft
+                     FROM rebonds WHERE origine = 'mass_email' GROUP BY 1),
+             s AS (SELECT (occurred_at AT TIME ZONE 'Europe/Paris')::date AS jour, count(*) n FROM suppressions
+                    WHERE scope = 'global' GROUP BY 1)
         SELECT j.jour, COALESCE(e.n, 0) envoyes, COALESCE(l.n, 0) livres,
-               COALESCE(o.n, 0) ouverts, COALESCE(c.n, 0) cliques
+               COALESCE(o.n, 0) ouverts, COALESCE(c.n, 0) cliques,
+               COALESCE(b.hard, 0) hard, COALESCE(b.soft, 0) soft, COALESCE(s.n, 0) liste_noire
           FROM j LEFT JOIN e USING (jour) LEFT JOIN l USING (jour)
                  LEFT JOIN o USING (jour) LEFT JOIN c USING (jour)
+                 LEFT JOIN b USING (jour) LEFT JOIN s USING (jour)
          ORDER BY j.jour""", {"n": jours})
     return {"jours": jours, "serie": [{**x, "jour": x["jour"].isoformat()} for x in lignes]}
 
 
 # ── Campagnes ────────────────────────────────────────────────────────────────
 
+# Entonnoir d'une campagne (Camille, 30/09) : importés → nettoyage Mailnjoy → autres exclusions →
+# éligibles → envoyés → délivrés / non délivrés (hard, soft, refus liés à l'IP : jobs/rebonds.py).
+# Chaque étape = la précédente moins ses pertes, pour que les chiffres se lisent de haut en bas.
+ENTONNOIR_SQL = """
+    SELECT count(*) FILTER (WHERE r.import_status = 'imported') AS importes,
+           count(*) FILTER (WHERE r.import_status IN ('duplicate', 'invalid_syntax', 'empty')) AS rejetes_import,
+           count(*) FILTER (WHERE r.eligibility_status = 'excluded' AND r.eligibility_reason IN ('risky', 'unknown')) AS mj_risquees,
+           count(*) FILTER (WHERE r.eligibility_status = 'excluded' AND r.eligibility_reason IN ('invalid', 'disposable')) AS mj_invalides,
+           count(*) FILTER (WHERE r.eligibility_status = 'excluded' AND r.eligibility_reason IN ('role', 'error')) AS mj_autres,
+           count(*) FILTER (WHERE r.import_status = 'imported' AND r.eligibility_status = 'pending') AS mj_en_cours,
+           count(*) FILTER (WHERE r.eligibility_reason = 'hors_cible_b2c') AS hors_cible,
+           count(*) FILTER (WHERE r.eligibility_reason = 'envoye_en_test') AS deja_testes,
+           count(*) FILTER (WHERE r.eligibility_reason = 'suppressed') AS liste_noire,
+           count(*) FILTER (WHERE r.eligibility_reason LIKE 'preference%%') AS preferences,
+           count(*) FILTER (WHERE r.eligibility_status = 'eligible') AS eligibles_envoi,
+           count(*) FILTER (WHERE r.eligibility_status = 'eligible' AND r.send_status IN ('pending', 'queued')) AS en_attente,
+           count(*) FILTER (WHERE r.send_status IN ('submitted', 'delivered', 'bounced')) AS envoyes_total,
+           count(*) FILTER (WHERE r.send_status IN ('rejected', 'failed')) AS refus_sweego,
+           count(*) FILTER (WHERE r.send_status = 'submitted' AND r.delivered_at IS NULL) AS en_transit,
+           count(*) FILTER (WHERE r.delivered_at IS NOT NULL) AS delivres,
+           count(*) FILTER (WHERE r.send_status = 'bounced' AND r.delivered_at IS NULL) AS non_delivres,
+           -- Une seule famille par destinataire (revue du 30/09 : un soft puis un hard comptait deux fois).
+           count(*) FILTER (WHERE r.send_status = 'bounced' AND fam.f = 'hard') AS nd_hard,
+           count(*) FILTER (WHERE r.send_status = 'bounced' AND fam.f = 'soft') AS nd_soft,
+           count(*) FILTER (WHERE r.send_status = 'bounced' AND fam.f = 'expediteur') AS nd_ip
+      FROM recipients r
+      LEFT JOIN LATERAL (SELECT b.famille AS f FROM rebonds b
+                          WHERE r.send_status = 'bounced' AND b.email_hash = r.email_hash
+                            AND b.campagne = 'mm-' || r.campaign_id::text AND b.famille IN ('hard', 'soft', 'expediteur')
+                          ORDER BY CASE b.famille WHEN 'hard' THEN 1 WHEN 'soft' THEN 2 ELSE 3 END LIMIT 1) fam ON TRUE
+     WHERE r.campaign_id = c.id AND r.target_version_id = c.target_version_id
+"""
+
+
+def _entonnoir(x: dict) -> dict:
+    """Met l'entonnoir en forme (fonction pure, testée) : retenus = importés − écartés Mailnjoy."""
+    ecartes = (x.get("mj_risquees") or 0) + (x.get("mj_invalides") or 0) + (x.get("mj_autres") or 0)
+    autres = (x.get("hors_cible") or 0) + (x.get("deja_testes") or 0) + (x.get("liste_noire") or 0) + (x.get("preferences") or 0)
+    nd = x.get("non_delivres") or 0
+    return {
+        "importes": x.get("importes") or 0, "rejetes_import": x.get("rejetes_import") or 0,
+        "ecartes_mailnjoy": ecartes, "mj_risquees": x.get("mj_risquees") or 0, "mj_invalides": x.get("mj_invalides") or 0,
+        "mj_autres": x.get("mj_autres") or 0, "mj_en_cours": x.get("mj_en_cours") or 0,
+        "retenus_mailnjoy": (x.get("importes") or 0) - ecartes,
+        "autres_exclusions": autres, "hors_cible": x.get("hors_cible") or 0, "deja_testes": x.get("deja_testes") or 0,
+        "liste_noire": x.get("liste_noire") or 0, "preferences": x.get("preferences") or 0,
+        "eligibles": x.get("eligibles_envoi") or 0, "en_attente": x.get("en_attente") or 0,
+        "envoyes": x.get("envoyes_total") or 0, "refus_sweego": x.get("refus_sweego") or 0, "en_transit": x.get("en_transit") or 0,
+        "delivres": x.get("delivres") or 0, "non_delivres": nd,
+        "nd_hard": x.get("nd_hard") or 0, "nd_soft": x.get("nd_soft") or 0, "nd_ip": x.get("nd_ip") or 0,
+        "nd_autre": max(0, nd - (x.get("nd_hard") or 0) - (x.get("nd_soft") or 0) - (x.get("nd_ip") or 0)),
+    }
+
+
+@router.get("/campaigns/{campaign_id}/entonnoir")
+def entonnoir_campagne(campaign_id: str, request: Request):
+    _superadmin(request)
+    _campagne(campaign_id)
+    x = pg.ligne("SELECT e.* FROM campaigns c LEFT JOIN LATERAL (" + ENTONNOIR_SQL + ") e ON TRUE WHERE c.id = %(c)s",
+                 {"c": campaign_id})
+    return _entonnoir(x or {})
+
+
 @router.get("/campaigns")
 def liste(request: Request, archives: bool = False):
     _superadmin(request)
-    return {"campaigns": pg.lignes("""
-        SELECT c.id, c.internal_name, c.status, c.subject, c.dispatch_mode,
+    # JIT de PostgreSQL désactivé pour CETTE requête (revue du 30/09 : 964 ms de compilation pour 19 ms
+    # d'exécution, le coût estimé dépassant jit_above_cost).
+    with pg.connexion() as cur:
+        cur.execute("SET LOCAL jit = off")
+        cur.execute("""
+        SELECT ent.*, c.id, c.internal_name, c.status, c.subject, c.dispatch_mode,
                c.created_at, c.updated_at, c.created_by, c.target_version,
                tv.original_filename, tv.unique_emails, tv.validation_eligible_count,
                tv.total_rows, fam.safe, fam.risky, fam.spam, fam.non_verifies,
@@ -177,10 +253,15 @@ def liste(request: Request, archives: bool = False):
           LEFT JOIN LATERAL (
                SELECT summary, created_at FROM campaign_events e
                 WHERE e.campaign_id = c.id ORDER BY e.created_at DESC LIMIT 1) ev ON TRUE
+          LEFT JOIN LATERAL (""" + ENTONNOIR_SQL + """) ent ON TRUE
           LEFT JOIN campaign_target_versions tv ON tv.id = c.target_version_id
          WHERE (c.status = 'archived') = %(archives)s
          ORDER BY c.created_at DESC
-    """, {"archives": archives})}
+    """, {"archives": archives})
+        lignes = [dict(r) for r in cur.fetchall()]
+    # Les colonnes brutes de l'entonnoir sont regroupées sous « entonnoir » (les autres clés ne changent pas).
+    brutes = set(re.findall(r"\bAS (\w+)", ENTONNOIR_SQL))
+    return {"campaigns": [{**{k: v for k, v in x.items() if k not in brutes}, "entonnoir": _entonnoir(x)} for x in lignes]}
 
 
 @router.post("/campaigns")
@@ -691,7 +772,7 @@ def _desinscrire(t: str) -> tuple[bool, str]:
         return False, "Ce lien de désinscription n'est plus valide."
     pg.ecrire("""INSERT INTO suppressions (email_hash, email_normalized, reason, source, scope, metadata)
                  VALUES (%(h)s, %(e)s, 'unsubscribe', 'lien', 'global', %(m)s::jsonb)
-                 ON CONFLICT DO NOTHING""",
+                 """ + pg.SUPPRESSION_SUR_CONFLIT,
               {"h": r["email_hash"], "e": r["email_normalized"],
                "m": json.dumps({"campaign_id": str(r["campaign_id"]), "recipient_id": rid})})
     pg.ecrire("""UPDATE recipients SET unsubscribed_at = COALESCE(unsubscribed_at, now()),
@@ -939,6 +1020,43 @@ def _hetrix(fn, *args):
         return fn(*args)
     except hetrix.ErreurHetrix as e:
         raise HTTPException(status_code=502, detail=str(e))
+
+
+@router.get("/stats/rebonds")
+def stats_rebonds(request: Request):
+    """Soft / hard bounces (jobs/rebonds.py) : Mass Email, tout le compte Sweego par émetteur, liste noire globale."""
+    _superadmin(request)
+    from jobs import rebonds
+    par = pg.lignes("""SELECT origine, famille, count(DISTINCT email_hash) AS n FROM rebonds
+                        WHERE famille <> 'technique' GROUP BY 1, 2""")
+    out: dict = {}
+    for x in par:
+        out.setdefault(x["origine"], {"hard": 0, "soft": 0, "expediteur": 0})[x["famille"]] = x["n"]
+    liste = {x["reason"]: x["n"] for x in pg.lignes(
+        "SELECT reason, count(*) n FROM suppressions WHERE scope = 'global' GROUP BY 1")}
+    envoyes = pg.valeur("SELECT count(*) FROM recipients WHERE submitted_at IS NOT NULL") or 0
+    return {"mass_email": {**out.get("mass_email", {"hard": 0, "soft": 0, "expediteur": 0}), "envoyes": envoyes},
+            "compte_sweego": out, "liste_noire": {"total": sum(liste.values()), **liste},
+            "maj": pg.valeur("SELECT max(at) FROM rebonds")}
+
+
+@router.get("/campaigns/{campaign_id}/rebonds")
+def rebonds_campagne(campaign_id: str, request: Request):
+    _superadmin(request)
+    _campagne(campaign_id)
+    from jobs import rebonds
+    return rebonds.stats_campagne(campaign_id)
+
+
+@router.get("/campaigns/{campaign_id}/risque")
+def risque_campagne(campaign_id: str, request: Request, restants: bool = True):
+    """Agent « adresses à risque » : probabilité de hard bounce par destinataire (lecture seule)."""
+    _superadmin(request)
+    _campagne(campaign_id)
+    from jobs import risque_adresses
+    r = risque_adresses.scorer_campagne(campaign_id, restants)
+    r["detail"] = r.get("detail", [])[:200]
+    return r
 
 
 @router.get("/campaigns/{campaign_id}/reputation")

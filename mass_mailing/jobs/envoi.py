@@ -138,6 +138,9 @@ def preflight(campaign_id: str, acteur: str) -> dict:
     if listees:
         ajoute("reputation", False, "Réputation d'envoi : " + ", ".join(
             f"{x['cible']} listé sur {', '.join(l['rbl'] for l in x['listes']) or 'une liste noire'}" for x in listees))
+    elif rep["verifie"] and rep.get("avertissement"):
+        # Listé seulement sur une liste de réseau entier (UCEPROTECT 2/3) : on prévient, on ne bloque pas.
+        ajoute("reputation", False, "Réputation d'envoi : " + rep.get("raison", ""), bloquant=False)
     elif rep["verifie"]:
         ajoute("reputation", True, "Réputation d'envoi : " + ", ".join(
             f"{x['role']} {x['cible']} propre" for x in rep["elements"]) + " (HetrixTools)")
@@ -281,7 +284,7 @@ def envoyer_lot(job: dict, *, envoyeur=sweego.envoyer_un) -> dict:
         UPDATE recipients r SET send_status = 'skipped', eligibility_status = 'excluded',
                                 eligibility_reason = 'suppressed', updated_at = now()
          WHERE r.sending_batch_id = %(s)s AND r.send_status = 'queued'
-           AND EXISTS (SELECT 1 FROM suppressions x WHERE x.email_hash = r.email_hash
+           AND EXISTS (SELECT 1 FROM suppressions x WHERE x.email_hash = r.email_hash AND """ + pg.SUPPRESSION_ACTIVE.format(t="x") + """
                          AND (x.scope = 'global' OR (x.scope = 'campaign' AND x.scope_id = r.campaign_id)))
     """, {"s": sb_id})
     # Dernier verrou B2C : aucune adresse d'organisation ne part d'une campagne grand public,
@@ -460,7 +463,7 @@ def synchroniser(campaign_id: str) -> dict:
                          SELECT email_hash, email_normalized, %(m)s, 'sweego', 'global',
                                 jsonb_build_object('swg_uid', %(u)s::text)
                            FROM recipients WHERE campaign_id = %(c)s AND sweego_message_id = %(u)s
-                         ON CONFLICT DO NOTHING""",
+                         """ + pg.SUPPRESSION_SUR_CONFLIT,
                       {"m": motif, "u": x.get("swg_uid"), "c": campaign_id})
     # Plainte reçue par WEBHOOK (28/09 : les logs n'avaient pas le drapeau `spam`, la plaignante n'était
     # ni marquée ni supprimée) : marquage du destinataire + suppression globale, définitive.
@@ -474,7 +477,7 @@ def synchroniser(campaign_id: str) -> dict:
                         jsonb_build_object('swg_uid', r.sweego_message_id, 'origine', 'webhook')
                    FROM recipients r WHERE r.campaign_id = %(c)s AND r.complained_at IS NOT NULL
                     AND NOT EXISTS (SELECT 1 FROM suppressions s WHERE s.email_hash = r.email_hash AND s.reason = 'complaint')
-                 ON CONFLICT DO NOTHING""", {"c": campaign_id})
+                 """ + pg.SUPPRESSION_SUR_CONFLIT, {"c": campaign_id})
     stats = statistiques(campaign_id)
     pg.ecrire("UPDATE campaigns SET stats_snapshot = %(s)s::jsonb WHERE id = %(c)s",
               {"s": json.dumps({**stats, "synchro": datetime.now(timezone.utc).isoformat()}),

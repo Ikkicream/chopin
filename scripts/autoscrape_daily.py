@@ -141,6 +141,10 @@ def _secteurs(site: str = SITE) -> list[str]:
 
 STATE_PATH = BASE_DIR / "memory" / "autoscrape" / f"{SITE}-daily.json"
 PAUSE_PATH = BASE_DIR / "memory" / "autoscrape" / f"{SITE}-daily-pause.flag"
+# File PRIORITAIRE (Camille, 30/09 : « à la relance, tu scrapes toutes les agences de Paris ») :
+# liste JSON d'identifiants de cibles (« lcr:agence-web:75 »…) jouées AVANT le choix automatique,
+# dans l'ordre, tant qu'elles sont éligibles (pending, sous le plafond de passes, secteur autorisé).
+FORCER_PATH = BASE_DIR / "memory" / "autoscrape" / f"{SITE}-forcer.json"
 
 RESUMABLE = ("blocked_serper", "interrupted", "timeout", "stopped", "error")
 LIVE = ("running", "starting", "stopping", "cleaning")
@@ -386,6 +390,15 @@ def next_target(site: str = SITE) -> dict | None:
     #   - s'il est muet, illisible ou sans candidat, on retombe sur l'ordre historique.
     eligibles = {t["id"]: t for t in items}
     try:
+        forcees = json.loads(FORCER_PATH.read_text()) if FORCER_PATH.exists() else []
+    except Exception as e:  # noqa: BLE001
+        print(f"[autoscrape] file prioritaire illisible ({e}) — ignorée", flush=True)
+        forcees = []
+    for tid in forcees:
+        if tid in eligibles:
+            print(f"[autoscrape] file prioritaire : {tid}", flush=True)
+            return {**eligibles[tid], "priorite_stephane": "file prioritaire (Camille)"}
+    try:
         import stephane
         avis = stephane.conseiller(site, combien=len(eligibles) or 1)
         for c in avis.get("conseil") or []:
@@ -554,6 +567,17 @@ def decide(site: str = SITE) -> dict:
                     "current": cur, "valid": 0, "run_status": "lost"}
         return {"action": "resume", "why": f"statut '{pstatus}' — relance", "current": cur,
                 "valid": int(prog.get("valid") or 0)}
+
+    # Quota Basile épuisé (30/09) : une passe sans Basile rentre à vide et consomme quand même
+    # une cible de la période (28/08 : 15 passes vides, 30 cibles grillées). On attend la remise
+    # à zéro du 1er du mois (UTC) au lieu de brûler la file.
+    try:
+        import basile_quota
+        if basile_quota.restant() <= 0:
+            return {"action": "skip", "why": "quota Basile du mois épuisé — reprise automatique "
+                                             "à sa remise à zéro (1er du mois, 00:00 UTC)"}
+    except Exception as e:  # noqa: BLE001
+        print(f"[autoscrape] quota Basile illisible ({e}) — on continue", flush=True)
 
     worked = _night_worked(st)
     if len(worked) >= _max_cibles():

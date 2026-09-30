@@ -97,5 +97,24 @@ class Decisions(unittest.TestCase):
         self.assertEqual(d["etat"], "paused")
 
 
+class Reprise(unittest.TestCase):
+    """30/09 : une file en pause sans envoi restait en pause pour toujours (« échantillon insuffisant »)."""
+    from datetime import datetime, timedelta, timezone
+    T = datetime(2026, 9, 30, 12, tzinfo=timezone.utc)
+    E = {"debit_heure": 48, "plafond_jour": 121, "derniere_hausse": None, "jour_chauffe": 3, "groupe": "orange", "etat": "paused"}
+
+    def test_reste_en_pause_avant_48h(self):
+        d = decider({**self.E, "derniere_suspension": self.T - self.timedelta(hours=29)}, m(), m(), AUJ, self.T)
+        self.assertEqual((d["decision"], d["etat"]), ("maintenir", "paused"))
+
+    def test_reprise_apres_48h_debit_divise_par_deux(self):
+        d = decider({**self.E, "derniere_suspension": self.T - self.timedelta(hours=49)}, m(), m(), AUJ, self.T)
+        self.assertEqual((d["decision"], d["etat"], d["debit"]), ("reprendre", "recovery", 24.0))
+
+    def test_nouvelle_plainte_repasse_en_pause(self):
+        d = decider({**self.E, "derniere_suspension": self.T - self.timedelta(hours=49)}, m(), m(tentes=10, acceptes=10, plaintes=1), AUJ, self.T)
+        self.assertEqual(d["decision"], "suspendre")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -28,6 +28,7 @@ from infra import pg  # noqa: E402
 
 PARIS = ZoneInfo("Europe/Paris")
 FENETRE_ENVOI = (8, 22)          # Camille, 27/09 : Mass Email envoie de 8h à 22h
+REPRISE_APRES_PAUSE_H = 48       # reprise prudente 48 h après la dernière suspension (30/09)
 HEURES_FENETRE = FENETRE_ENVOI[1] - FENETRE_ENVOI[0]
 ECHANTILLON_MIN_24H = 20
 
@@ -190,9 +191,21 @@ def decider(etat: dict, m1: dict, m24: dict, aujourd_hui, maintenant: datetime |
         motif = (f"{m24['critiques']} refus de politique / spam / authentification sur 24 h" if m24["critiques"] >= 2
                  else f"plaintes {plaintes24:.2f} % > 0,3 %")
         return {"decision": "suspendre", "etat": "paused", "debit": debit, "motif": motif, "confiance": "élevée"}
+    maintenant = maintenant or datetime.now(timezone.utc)
+    # Reprise après pause (30/09 : Orange restait en pause pour toujours — sans envoi, « échantillon
+    # insuffisant » maintenait la pause indéfiniment). 48 h après la DERNIÈRE suspension, sans nouvelle
+    # plainte ni refus critique (vérifié juste au-dessus), la file repart à débit réduit de moitié.
+    if etat.get("etat") == "paused":
+        susp = etat.get("derniere_suspension")
+        if susp is None or (maintenant - susp).total_seconds() >= REPRISE_APRES_PAUSE_H * 3600:
+            return {"decision": "reprendre", "etat": "recovery", "debit": max(5.0, debit * 0.5),
+                    "motif": f"reprise prudente : {REPRISE_APRES_PAUSE_H} h sans plainte ni refus critique depuis la suspension",
+                    "confiance": "moyenne"}
+        reste = REPRISE_APRES_PAUSE_H - (maintenant - susp).total_seconds() / 3600
+        return {"decision": "maintenir", "etat": "paused", "debit": debit,
+                "motif": f"en pause : reprise possible dans {reste:.0f} h si aucune nouvelle plainte", "confiance": "élevée"}
     # Période d'observation (source § 15 « réévaluation ») : pas de nouvelle baisse tant que la
     # précédente n'a pas eu le temps de produire son effet (1 h après un freinage, 24 h sinon).
-    maintenant = maintenant or datetime.now(timezone.utc)
     reduit = etat.get("dernier_reduit")
     depuis_baisse = (maintenant - reduit).total_seconds() if reduit else None
     if m1["limites"] >= 1:
@@ -278,16 +291,17 @@ def evaluer() -> int:
                                         AND flux = %(fx)s AND groupe = %(g)s GROUP BY 1) x WHERE lim = 0""", prm) or 0)
         base = PROFILS.get(f["groupe"], PROFILS["autres"])
         plafond = int(base[1] * base[2] ** max(0, jours - 1))
-        d = decider({**etat, "jour_chauffe": jours, "groupe": f["groupe"]}, m1, m24, aujourd_hui, maintenant)
+        susp = pg.valeur("SELECT max(at) FROM capacite_decisions WHERE cle = %(c)s AND decision = 'suspendre'", {"c": cle})
+        d = decider({**etat, "jour_chauffe": jours, "groupe": f["groupe"], "derniere_suspension": susp}, m1, m24, aujourd_hui, maintenant)
         ancien = float(etat["debit_heure"])
         pg.ecrire("""UPDATE capacite_files SET etat = %(e)s, debit_heure = %(d)s, plafond_jour = %(p)s,
                             capacite_apprise_heure = GREATEST(capacite_apprise_heure, %(a)s), jour_chauffe = %(j)s,
                             derniere_hausse = CASE WHEN %(h)s THEN %(auj)s ELSE derniere_hausse END,
                             dernier_reduit = CASE WHEN %(r)s THEN now() ELSE dernier_reduit END,
-                            pause_jusqu_a = CASE WHEN %(e)s = 'paused' THEN now() + interval '6 hours' ELSE pause_jusqu_a END,
+                            pause_jusqu_a = CASE WHEN %(s)s THEN now() + interval '6 hours' ELSE pause_jusqu_a END,
                             metriques = %(m)s::jsonb, maj = now() WHERE cle = %(c)s""",
                   {"e": d["etat"], "d": round(d["debit"], 2), "p": plafond, "a": apprise, "j": jours,
-                   "h": d["decision"] == "augmenter", "r": d["decision"] == "reduire", "auj": aujourd_hui, "m": json.dumps({"1h": m1, "24h": m24}), "c": cle})
+                   "h": d["decision"] == "augmenter", "r": d["decision"] == "reduire", "s": d["decision"] == "suspendre", "auj": aujourd_hui, "m": json.dumps({"1h": m1, "24h": m24}), "c": cle})
         # On ne journalise que les CHANGEMENTS (et la 1re évaluation du jour), pas chaque tour.
         dernier = pg.ligne("SELECT decision, etat, at FROM capacite_decisions WHERE cle = %(c)s ORDER BY at DESC LIMIT 1", {"c": cle})
         if (not dernier or d["decision"] != "maintenir" or dernier["etat"] != d["etat"]
