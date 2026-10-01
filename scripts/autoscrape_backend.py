@@ -747,10 +747,18 @@ def run_autoscrape(site: str, sectors, region: str | None = None, dept: str | No
                         # être taillée pour une ville. On lui laisse ce qui reste à faire.
                         remaining = (max(1, target_contacts - cum["valid"])
                                      if target_contacts else per_city * 5)
+                        _base_vb = cum["valid_basile"]
+
+                        def _suivi_basile(p, _b=_base_vb):
+                            # Progression en direct (01/10) : l'écran voyait 0 pendant tout l'appel.
+                            cum["valid"] = cum["valid_serper"] + _b + int(p.get("valid") or 0)
+                            cum["kept_total"] = cum["valid"]
+                            cum["current_detail"] = f"{sector} · Basile dept {dcode} · {int(p.get('valid') or 0)} gardés"
+                            emit()
                         try:
                             rb = bb.run_sector_for_dept(
                                 site, sector, dcode, region_code=region,
-                                target=remaining, dry_run=False,
+                                target=remaining, dry_run=False, progress_cb=_suivi_basile,
                             )
                             cum["valid_basile"] += rb.get("valid", 0)
                             cum["rejected"] += rb.get("rejected", 0)

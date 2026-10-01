@@ -501,7 +501,7 @@ def _progress_is_ours(prog: dict, cur: dict) -> bool:
             and set(prog.get("sectors") or []) == {cur.get("sector")})
 
 
-def decide(site: str = SITE) -> dict:
+def decide(site: str = SITE, ignorer_grace: bool = False) -> dict:
     """Que faut-il faire maintenant ? (aucun effet de bord, hors flush des écritures)"""
     import autoscrape_backend as asb
 
@@ -521,6 +521,13 @@ def decide(site: str = SITE) -> dict:
     if live.get("status") in LIVE and (time.time() - (live.get("updated_at") or 0) < 300):
         return {"action": "skip", "why": "un scrape tourne déjà",
                 "live": {k: live.get(k) for k in ("status", "scope", "valid", "current_city")}}
+
+    # Délai de grâce : la passe lancée il y a moins de 3 min n'a peut-être pas encore écrit son
+    # statut ni sa progression — décider maintenant, c'est relire la passe d'avant (01/10).
+    # `work`, lui, est LE processus qui vient d'être lancé : il ne doit pas se bloquer lui-même
+    # (01/10 : sans `ignorer_grace`, chaque lancement s'annulait — plus aucune collecte).
+    if not ignorer_grace and time.time() - float(st.get("dernier_lancement") or 0) < GRACE_LANCEMENT_S:
+        return {"action": "skip", "why": "lancement en cours (délai de grâce de 3 min)"}
 
     cur = st.get("current")
     prog = asb.read_progress(site)
@@ -603,8 +610,30 @@ def decide(site: str = SITE) -> dict:
     return {"action": "start", "why": "nouvelle cible", "target": tgt}
 
 
+GRACE_LANCEMENT_S = 180   # après un lancement, ni relance ni clôture pendant 3 min (01/10)
+VERROU_TICK = BASE_DIR / "memory" / "autoscrape" / f"{SITE}-tick.lock"
+
+
 def tick(launch: bool = True) -> dict:
-    """Point d'entrée cron : instantané. Décide, puis lance `work` en détaché."""
+    """Point d'entrée cron : instantané. Décide, puis lance `work` en détaché.
+
+    Deux programmes l'appellent (le cron toutes les 15 min et `plancher_collecte --assurer`
+    toutes les 30) : à l'heure pile ils tombaient ensemble. Le 01/10 à 00:00 UTC, deux
+    lancements à 2 s d'écart ont chacun lu le fichier de progression de la passe PRÉCÉDENTE
+    (« done »), refermé la cible avec 0 contact et grillé ses passes : agences web de Paris
+    retirées sans avoir été collectées. D'où un verrou + un délai de grâce après lancement.
+    """
+    import fcntl
+    VERROU_TICK.parent.mkdir(parents=True, exist_ok=True)
+    with open(VERROU_TICK, "w") as verrou:
+        try:
+            fcntl.flock(verrou, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return {"ok": True, "skipped": "un autre déclenchement décide déjà"}
+        return _tick(launch)
+
+
+def _tick(launch: bool = True) -> dict:
     import autoscrape_backend as asb
 
     in_window, why = asb.within_scrape_window()
@@ -638,6 +667,9 @@ def tick(launch: bool = True) -> dict:
     if not launch:
         return {"ok": True, "would": d}
 
+    st = load_state()
+    st["dernier_lancement"] = time.time()
+    save_state(st)
     log = open(BASE_DIR / "logs" / "autoscrape_daily.log", "ab")
     subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "work"],
                      stdout=log, stderr=log, start_new_session=True, cwd=str(BASE_DIR))
@@ -656,7 +688,7 @@ def work() -> dict:
     if not in_window:
         return {"ok": False, "skipped": why}
 
-    d = decide()  # re-décide : deux ticks rapprochés ne doivent pas lancer deux runs
+    d = decide(ignorer_grace=True)  # re-décide : « un scrape tourne déjà » empêche toujours un second run
     if d["action"] not in ("start", "resume"):
         return {"ok": True, "skipped": d.get("why"), "action": d["action"]}
 

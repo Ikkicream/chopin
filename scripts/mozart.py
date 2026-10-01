@@ -333,6 +333,8 @@ def _candidats(site: str, declencheur: dict, limite: int = 500) -> list[tuple]:
     un premier scénario doit pouvoir se lire en entier avant qu'on en ajoute.
     """
     d = declencheur.get("data") or {}
+    if d.get("evenement") == "deja_contacte":
+        return _candidats_deja_contactes(site, d, limite)
     jours = int(d.get("depuis_jours") or 7)
     secteurs = [s for s in (d.get("secteurs") or []) if s]
     # Filtre géographique optionnel (30/09 : « les agences de Paris ») : liste de codes
@@ -350,6 +352,33 @@ def _candidats(site: str, declencheur: dict, limite: int = 500) -> list[tuple]:
         ORDER BY ct.created_at DESC
         LIMIT %(lim)s""",
         {"site": site, "j": jours, "secteurs": secteurs, "depts": depts, "lim": int(limite)})
+
+
+def _candidats_deja_contactes(site: str, d: dict, limite: int = 500) -> list[tuple]:
+    """Déclencheur « a déjà reçu un message » (01/10/2026) : contacts du site dont le DERNIER
+    envoi date d'au moins `min_jours` et d'au plus `max_jours`. Sert aux parcours de suivi.
+    La règle des 120 jours reste appliquée à l'envoi par `maildoso_backend.send_email` :
+    ce déclencheur fait entrer, il n'ouvre aucune porte."""
+    mini, maxi = int(d.get("min_jours") or 14), int(d.get("max_jours") or 120)
+    secteurs = [x for x in (d.get("secteurs") or []) if x]
+    depts = [str(x).strip() for x in (d.get("depts") or []) if str(x).strip()]
+    cond = (" AND ct.sectors && %(secteurs)s" if secteurs else "") + \
+           (" AND ct.dept_code = ANY(%(depts)s)" if depts else "")
+    return _q(f"""
+        SELECT ct.id, lower(ct.email::text), ct.prenom, ct.nom, ct.societe, ct.city
+        FROM contacts ct
+        JOIN contact_sites cs ON cs.contact_id = ct.id AND cs.site_code = %(site)s
+        JOIN LATERAL (SELECT max(ev.occurred_at) AS dernier FROM email_events ev
+                       WHERE lower(ev.email::text) = lower(ct.email::text)
+                         AND ev.event_type = 'sent' AND ev.site_code = %(site)s) e ON TRUE
+        WHERE ct.etat = 'ok' AND NOT COALESCE(ct.global_blacklisted, false)
+          AND cs.state <> 'blacklisted'
+          AND e.dernier <= now() - make_interval(days => %(mini)s)
+          AND e.dernier >= now() - make_interval(days => %(maxi)s){cond}
+        ORDER BY e.dernier
+        LIMIT %(lim)s""",
+        {"site": site, "mini": mini, "maxi": maxi, "secteurs": secteurs, "depts": depts,
+         "lim": int(limite)})
 
 
 # ── Ce que les boîtes peuvent RÉELLEMENT absorber ────────────────────────────
@@ -762,6 +791,10 @@ def _jouer_un_pas(sc: dict, insc: dict, dry_run: bool, graphe=None) -> dict:
                      {"s": sc["id"], "e": insc["email"]})
         if dernier and dernier[0][0]:
             depuis = dernier[0][0]
+        elif d.get("retro_jours"):
+            # Premier embranchement d'un parcours de SUIVI (01/10) : aucun email du scénario
+            # n'est encore parti, on regarde la réaction aux envois précédents (campagne).
+            depuis = datetime.now(timezone.utc) - timedelta(days=int(d["retro_jours"]))
         reagi = _a_reagi(insc["email"], sc["site_code"], depuis,
                          "clique" if quoi == "clique" else "ouvert")
         branche = "oui" if reagi else "non"

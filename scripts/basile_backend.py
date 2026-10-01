@@ -410,6 +410,10 @@ def run_segment(site: str, kind: str, filters: dict, *, sector: str | None = Non
                     cpb.upsert_site_history(cid, site, state="cold_email",
                                             source="basile", by="basile_segment")
                 out["valid"] += 1
+                # Progression EN DIRECT (01/10) : une page Basile peut prendre des heures (repli
+                # email par le site web) ; sans ça l'écran affichait « 0 scrappé » tout du long.
+                if progress_cb:
+                    progress_cb({"page": page, "collected": out["collected"], "valid": out["valid"]})
             except Exception as e:  # noqa: BLE001
                 out["errors"] += 1
                 print(f"  [basile] lead error (skip): {e}", file=sys.stderr)
@@ -742,7 +746,8 @@ def _city_to_basile_city(city_name: str) -> str:
 
 def run_sector_for_dept(site: str, sector: str, dept_code: str,
                         region_code: str | None = None, target: int = 200,
-                        delay: float = DEFAULT_DELAY, dry_run: bool = False) -> dict:
+                        delay: float = DEFAULT_DELAY, dry_run: bool = False,
+                        progress_cb=None) -> dict:
     """Collecte Basile pour un secteur × un DÉPARTEMENT entier.
 
     Remplace l'appel ville par ville. Le filtre `headquarters_city` ne voyait que les
@@ -779,9 +784,37 @@ def run_sector_for_dept(site: str, sector: str, dept_code: str,
     }
     try:
         BASILE_BLOCKED_STATUS = None
+        # Découpage automatique (01/10/2026) : au-delà de EXPORT_HARD_CAP résultats, un segment
+        # n'est pas extrait (« segmenter avant extraction ») et la passe se clôt à ZÉRO. Les
+        # agences web de Paris (25 802 sociétés) ne rendaient donc jamais rien — exactement les
+        # gros départements qui comptent le plus. On découpe par code NAF, morceau par morceau.
+        if len(nafs) > 1 and count("companies", filters) > EXPORT_HARD_CAP:
+            cumul = {"valid": 0, "rejected": 0, "duplicates": 0, "errors": 0, "collected": 0,
+                     "website_scraped": 0, "status": "done", "dept": dept_code,
+                     "sector": sector, "decoupage": []}
+            reste = target
+            for naf in nafs:
+                if reste <= 0:
+                    break
+                morceau = {**filters, "naf_code": {"include": [naf]}}
+                deja = cumul["valid"]
+                r = run_segment(site, "companies", morceau, sector=sector, dept_code=dept_code,
+                                region_code=region_code, max_contacts=reste, delay=delay,
+                                dry_run=dry_run,
+                                progress_cb=(lambda p, d=deja: progress_cb({**p, "valid": d + p.get("valid", 0)}))
+                                if progress_cb else None)
+                for k in ("valid", "rejected", "duplicates", "errors", "collected", "website_scraped"):
+                    cumul[k] += int(r.get(k) or 0)
+                cumul["decoupage"].append({"naf": naf, "total": r.get("total"),
+                                           "valid": r.get("valid"), "status": r.get("status")})
+                if r.get("status") == "blocked":
+                    cumul["status"] = "blocked"
+                    break
+                reste -= int(r.get("valid") or 0)
+            return cumul
         res = run_segment(site, "companies", filters, sector=sector, dept_code=dept_code,
                           region_code=region_code, max_contacts=target, delay=delay,
-                          dry_run=dry_run)
+                          dry_run=dry_run, progress_cb=progress_cb)
         res["dept"] = dept_code
         return res
     except RuntimeError as e:

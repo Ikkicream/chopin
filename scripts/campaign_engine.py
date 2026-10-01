@@ -603,6 +603,30 @@ def _lot_abandonne(camp: dict, today) -> bool:
 PIOCHE_MARGE = 4
 
 
+# Clôture d'une campagne à sec (01/10/2026) : « Agent immobilier, loi cazenave » restait
+# « running » à 76 % depuis le 25/09 — plus aucun contact envoyable, rien pour la clore, et
+# le tableau de bord l'affichait « en cours ». Sans envoi depuis JOURS_SANS_STOCK jours ET
+# sans contact disponible aujourd'hui, elle passe en « done », avec la raison.
+JOURS_SANS_STOCK = 3
+
+
+def _cloturer_si_stock_epuise(camp: dict, today: _date, dry_run: bool = False) -> bool:
+    try:
+        import journal_pg
+        _, dernier = journal_pg.envois_de_campagne(camp["site_code"], camp["id"])
+    except Exception as e:  # noqa: BLE001
+        print(f"[campaign_engine] clôture non évaluée ({type(e).__name__}: {e})", flush=True)
+        return False
+    if dernier and (today - _date.fromisoformat(str(dernier)[:10])).days < JOURS_SANS_STOCK:
+        return False
+    if dry_run:            # une simulation dit ce qui arriverait, elle ne clôt rien
+        return True
+    set_status(camp["id"], "done", f"terminée automatiquement le {today.isoformat()} : "
+                                   f"stock épuisé, aucun envoi depuis {str(dernier)[:10] if dernier else 'le début'}")
+    print(f"[campaign_engine] {camp['id']} close : stock épuisé", flush=True)
+    return True
+
+
 def dispatch_campaign(cid: str, today: _date | None = None, dry_run: bool = False) -> dict:
     """Exécute le lot du jour pour une campagne. Idempotent par jour."""
     today = today or _date.today()
@@ -676,6 +700,10 @@ def dispatch_campaign(cid: str, today: _date | None = None, dry_run: bool = Fals
             print(f"[campaign_engine] {cid} : contacts écartés à la pioche faute de "
                   + ", ".join(f"{v} ({k})" for v, k in _ecartes.items()), flush=True)
         if not contacts and _ecartes:
+            if _cloturer_si_stock_epuise(camp, today, dry_run):
+                return {"ok": True, "done": True, "sent": 0, "stock_incomplet": _ecartes,
+                        "note": "campagne terminée : stock épuisé depuis plus de "
+                                f"{JOURS_SANS_STOCK} jours"}
             return {"ok": True, "sent": 0, "stock_incomplet": _ecartes,
                     "note": "aucun contact complet disponible : tous les contacts restants "
                             "laisseraient une variable vide (" + ", ".join(_ecartes) + ")"}
@@ -692,6 +720,9 @@ def dispatch_campaign(cid: str, today: _date | None = None, dry_run: bool = Fals
     contacts = contacts[:n]
     emails = [ct["email"] for ct in contacts if ct.get("email")]
     if not emails:
+        if _cloturer_si_stock_epuise(camp, today, dry_run):
+            return {"ok": True, "done": True, "sent": 0,
+                    "note": f"campagne terminée : aucun contact éligible depuis plus de {JOURS_SANS_STOCK} jours"}
         return {"ok": True, "sent": 0, "note": "aucun contact éligible aujourd'hui"}
 
     if dry_run:
