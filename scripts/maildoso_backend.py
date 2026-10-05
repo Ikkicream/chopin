@@ -22,7 +22,7 @@ import uuid as _uuid
 from collections.abc import Callable
 from datetime import date as _date, datetime, timezone
 from email.message import EmailMessage
-from email.utils import make_msgid
+from email.utils import formatdate, make_msgid
 from pathlib import Path
 
 import duckdb
@@ -486,7 +486,7 @@ def send_email(to_email: str, subject: str, text: str | None = None, html: str |
                to_name: str | None = None, mailbox: dict | None = None,
                in_reply_to: str | None = None, contact: dict | None = None,
                pieces_jointes: list | None = None, suivi_ouverture: bool = True,
-               usage: str | None = None) -> dict:
+               usage: str | None = None, relance_autorisee: bool = False) -> dict:
     """Envoie UN email via une boîte Maildoso (rotation auto si `mailbox` non fourni).
 
     text/html : au moins un des deux. Cold email → préférer text seul.
@@ -542,7 +542,9 @@ def send_email(to_email: str, subject: str, text: str | None = None, html: str |
     # Les BAT et les tests en sont exemptés : ils partent vers nos propres adresses, à
     # notre demande. La distinction est celle qui sert déjà au journal — un lot de campagne
     # porte six segments (« {site}-{campagne}-{AAAA}-{MM}-{JJ} »), tout le reste n'en est pas.
-    if len((campaign_id or "").split("-")) >= 6:
+    # `relance_autorisee` : exception étroite, vérifiée contact par contact par
+    # `mozart._relance_autorisee` (relance d'un premier envoi, 2 au plus — Camille, 05/10).
+    if len((campaign_id or "").split("-")) >= 6 and not relance_autorisee:
         try:
             import journal_pg
             if journal_pg.recemment_servis([to_email], SUPPRESSION_JOURS):
@@ -634,6 +636,10 @@ def send_email(to_email: str, subject: str, text: str | None = None, html: str |
     msg["Subject"] = subject
     rfc_msgid = make_msgid(domain=mb["email"].split("@", 1)[-1])
     msg["Message-ID"] = rfc_msgid
+    # En-tête Date OBLIGATOIRE (RFC 5322) — 05/10/2026 : il manquait. Gmail refuse un message
+    # sans Date valide ; le relais Maildoso l'ajoutait jusqu'au 30/09, plus depuis le 01/10 :
+    # tous les emails de la plateforme étaient acceptés en SMTP puis rejetés par Gmail.
+    msg["Date"] = formatdate(localtime=True)
     msg["List-Unsubscribe"] = f"<mailto:{mb['email']}?subject=unsubscribe>"
     if in_reply_to:
         msg["In-Reply-To"] = in_reply_to

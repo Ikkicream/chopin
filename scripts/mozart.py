@@ -325,7 +325,7 @@ def verifier(graphe: dict) -> list[str]:
 
 
 # ── Inscription : qui entre dans le scénario ──────────────────────────────────
-def _candidats(site: str, declencheur: dict, limite: int = 500) -> list[tuple]:
+def _candidats(site: str, declencheur: dict, limite: int = 500, scenario_id: str | None = None) -> list[tuple]:
     """Les contacts que le déclencheur fait entrer.
 
     Un seul événement pour l'instant — « nouveau contact » — et c'est volontaire : le
@@ -334,7 +334,9 @@ def _candidats(site: str, declencheur: dict, limite: int = 500) -> list[tuple]:
     """
     d = declencheur.get("data") or {}
     if d.get("evenement") == "deja_contacte":
-        return _candidats_deja_contactes(site, d, limite)
+        return _candidats_deja_contactes(site, d, limite, scenario_id)
+    if d.get("evenement") == "engages":
+        return _candidats_engages(site, d, limite, scenario_id)
     jours = int(d.get("depuis_jours") or 7)
     secteurs = [s for s in (d.get("secteurs") or []) if s]
     # Filtre géographique optionnel (30/09 : « les agences de Paris ») : liste de codes
@@ -354,7 +356,8 @@ def _candidats(site: str, declencheur: dict, limite: int = 500) -> list[tuple]:
         {"site": site, "j": jours, "secteurs": secteurs, "depts": depts, "lim": int(limite)})
 
 
-def _candidats_deja_contactes(site: str, d: dict, limite: int = 500) -> list[tuple]:
+def _candidats_deja_contactes(site: str, d: dict, limite: int = 500,
+                              scenario_id: str | None = None) -> list[tuple]:
     """Déclencheur « a déjà reçu un message » (01/10/2026) : contacts du site dont le DERNIER
     envoi date d'au moins `min_jours` et d'au plus `max_jours`. Sert aux parcours de suivi.
     La règle des 120 jours reste appliquée à l'envoi par `maildoso_backend.send_email` :
@@ -364,21 +367,80 @@ def _candidats_deja_contactes(site: str, d: dict, limite: int = 500) -> list[tup
     depts = [str(x).strip() for x in (d.get("depts") or []) if str(x).strip()]
     cond = (" AND ct.sectors && %(secteurs)s" if secteurs else "") + \
            (" AND ct.dept_code = ANY(%(depts)s)" if depts else "")
+    # « Un seul envoi » (05/10, relance des premiers emails) : le contact n'a reçu QUE le
+    # premier message. Sans ça, on relancerait quelqu'un qui a déjà eu sa séquence.
+    if d.get("un_seul_envoi"):
+        cond += " AND e.nb = 1"
+    # Jamais deux fois le même contact : sans cette exclusion, le tri « plus anciens d'abord »
+    # reproposait chaque jour les mêmes contacts, déjà inscrits — et n'en ajoutait aucun.
+    if scenario_id:
+        cond += (" AND NOT EXISTS (SELECT 1 FROM mozart_inscriptions mi WHERE mi.scenario_id = %(sid)s"
+                 " AND lower(mi.email::text) = lower(ct.email::text))")
     return _q(f"""
         SELECT ct.id, lower(ct.email::text), ct.prenom, ct.nom, ct.societe, ct.city
         FROM contacts ct
         JOIN contact_sites cs ON cs.contact_id = ct.id AND cs.site_code = %(site)s
-        JOIN LATERAL (SELECT max(ev.occurred_at) AS dernier FROM email_events ev
+        JOIN LATERAL (SELECT max(ev.occurred_at) AS dernier, min(ev.occurred_at) AS premier,
+                             count(*) AS nb FROM email_events ev
                        WHERE lower(ev.email::text) = lower(ct.email::text)
                          AND ev.event_type = 'sent' AND ev.site_code = %(site)s) e ON TRUE
         WHERE ct.etat = 'ok' AND NOT COALESCE(ct.global_blacklisted, false)
           AND cs.state <> 'blacklisted'
           AND e.dernier <= now() - make_interval(days => %(mini)s)
           AND e.dernier >= now() - make_interval(days => %(maxi)s){cond}
-        ORDER BY e.dernier
+        ORDER BY e.premier
         LIMIT %(lim)s""",
         {"site": site, "mini": mini, "maxi": maxi, "secteurs": secteurs, "depts": depts,
-         "lim": int(limite)})
+         "sid": scenario_id, "lim": int(limite)})
+
+
+def _emails_avec_rdv(site: str) -> set[str] | None:
+    """Adresses ayant pris RDV (table `bookings`, god_mode.duckdb, lecture seule).
+    None si illisible : l'appelant n'inscrit alors PERSONNE plutôt que de risquer de relancer
+    quelqu'un qui a déjà son RDV."""
+    try:
+        import duckdb
+        c = duckdb.connect(str(BASE_DIR / "data" / "god_mode.duckdb"), read_only=True)
+        try:
+            return {(r[0] or "").strip().lower() for r in c.execute(
+                "SELECT email FROM bookings WHERE site_code = ? AND email IS NOT NULL", [site]).fetchall()}
+        finally:
+            c.close()
+    except Exception as e:  # noqa: BLE001
+        print(f"[mozart] RDV illisibles ({type(e).__name__}: {e}) — aucune inscription « engagés »", flush=True)
+        return None
+
+
+def _candidats_engages(site: str, d: dict, limite: int = 500, scenario_id: str | None = None) -> list[tuple]:
+    """Déclencheur « engagés » (Camille, 05/10/2026) : contacts qui ont CLIQUÉ (clic non-proxy
+    dans les `jours` derniers jours) ou ont été promus après un clic/une réponse (état prm/lead),
+    SAUF ceux qui ont pris RDV, les clients (crm) et les désinscrits. Plus récents d'abord."""
+    rdv = _emails_avec_rdv(site)
+    if rdv is None:
+        return []
+    jours = int(d.get("depuis_jours") or 120)
+    secteurs = [x for x in (d.get("secteurs") or []) if x]
+    cond = " AND ct.sectors && %(secteurs)s" if secteurs else ""
+    if scenario_id:
+        cond += (" AND NOT EXISTS (SELECT 1 FROM mozart_inscriptions mi WHERE mi.scenario_id = %(sid)s"
+                 " AND lower(mi.email::text) = lower(ct.email::text))")
+    lignes = _q(f"""
+        SELECT ct.id, lower(ct.email::text), ct.prenom, ct.nom, ct.societe, ct.city,
+               GREATEST(k.dernier_clic, cs.last_action_at) AS recence
+        FROM contacts ct
+        JOIN contact_sites cs ON cs.contact_id = ct.id AND cs.site_code = %(site)s
+        LEFT JOIN LATERAL (SELECT max(ev.occurred_at) AS dernier_clic FROM email_events ev
+                            WHERE lower(ev.email::text) = lower(ct.email::text) AND ev.site_code = %(site)s
+                              AND ev.event_type = 'click'
+                              AND COALESCE((ev.meta->>'proxy')::boolean, false) = false
+                              AND ev.occurred_at > now() - make_interval(days => %(j)s)) k ON TRUE
+        WHERE ct.etat = 'ok' AND NOT COALESCE(ct.global_blacklisted, false)
+          AND cs.state NOT IN ('blacklisted', 'crm')
+          AND (k.dernier_clic IS NOT NULL OR cs.state IN ('prm', 'lead')){cond}
+        ORDER BY recence DESC NULLS LAST
+        LIMIT %(lim)s""",
+        {"site": site, "j": jours, "secteurs": secteurs, "sid": scenario_id, "lim": int(limite) + len(rdv)})
+    return [l[:6] for l in lignes if (l[1] or "") not in rdv][:int(limite)]
 
 
 # ── Ce que les boîtes peuvent RÉELLEMENT absorber ────────────────────────────
@@ -451,7 +513,16 @@ def inscrire(sc: dict, dry_run: bool = False, limite: int = 500) -> dict:
                          + (" (boîtes en chauffe)" if cap.get("en_chauffe") else "")),
                 "capacite_jour": cap["capacite"], "file": deja}
 
-    cands = _candidats(sc["site_code"], decl, min(limite, place))
+    # Plafond d'entrées par jour réglé sur le déclencheur (05/10 : « 30 contacts par jour »).
+    par_jour = int((decl.get("data") or {}).get("max_par_jour") or 0)
+    if par_jour:
+        aujourdhui = _q("""SELECT count(*) FROM mozart_inscriptions WHERE scenario_id = %(s)s
+                           AND (inscrit_le AT TIME ZONE 'Europe/Paris')::date
+                               = (now() AT TIME ZONE 'Europe/Paris')::date""", {"s": sc["id"]})[0][0]
+        place = min(place, max(0, par_jour - int(aujourdhui)))
+        if place <= 0:
+            return {"inscrits": 0, "candidats": 0, "note": f"plafond du jour atteint ({par_jour} entrées)"}
+    cands = _candidats(sc["site_code"], decl, min(limite, place), sc["id"])
     if dry_run:
         return {"inscrits": 0, "candidats": len(cands), "dry_run": True,
                 "exemples": [c[1] for c in cands[:5]]}
@@ -584,6 +655,57 @@ def expediteurs(site: str) -> list[dict]:
     return out
 
 
+# ── Exception « relance d'un premier envoi » (Camille, 05/10/2026) ────────────
+# La règle des 120 jours interdit tout second email à moins de 120 jours. Camille a demandé
+# de relancer, par Mozart, les agences qui n'ont reçu QUE le premier email. L'exception est
+# étroite et vérifiée ICI, contact par contact, avant d'être transmise à l'envoi :
+#   - le scénario la déclare (déclencheur `relance_premier_envoi: true`) ;
+#   - hors ce scénario, le contact n'a reçu qu'UN email en 120 jours, il y a au moins
+#     RELANCE_DELAI_MIN_J jours ;
+#   - ce scénario ne lui a pas déjà écrit RELANCE_MAX fois.
+# Désinscrits, plaignants et rebonds restent exclus par la liste de suppression, comme
+# toujours. Entre deux campagnes différentes, la règle des 120 jours ne bouge pas.
+RELANCE_MAX = 2
+RELANCE_DELAI_MIN_J = 14
+RELANCE_ENGAGES_DELAI_J = 7
+
+
+def _relance_autorisee(sc: dict, email: str) -> bool:
+    noeuds, _ = _graphe(sc)
+    decl = next((n for n in noeuds.values() if n.get("type") == "declencheur"), None)
+    dd = (decl or {}).get("data") or {}
+    mode = "premier_envoi" if dd.get("relance_premier_envoi") else (dd.get("relance_mode") or "")
+    if mode not in ("premier_envoi", "engages", "sequence"):
+        return False
+    maxi = int(dd.get("relance_max") or (3 if mode == "sequence" else RELANCE_MAX))
+    e = (email or "").strip().lower()
+    propres = _q("""SELECT count(*) FROM mozart_passages WHERE scenario_id = %(s)s
+                    AND lower(email::text) = %(e)s AND type_noeud = 'email' AND resultat = 'envoye'""",
+                 {"s": sc["id"], "e": e})[0][0]
+    if propres >= maxi:
+        return False
+    tous = _q("""SELECT count(*), min(occurred_at) FROM email_events
+                 WHERE lower(email::text) = %(e)s AND event_type = 'sent'
+                   AND occurred_at > now() - make_interval(days => %(j)s)""",
+              {"e": e, "j": md_suppression_jours()})[0]
+    hors_scenario, premier = int(tous[0]) - int(propres), tous[1]
+    if mode == "sequence":
+        # Relances D'UN MÊME parcours (05/10) : le contact n'a reçu aucun autre email que ceux
+        # de ce scénario en 120 jours ; le parcours ne peut pas dépasser `maxi` emails.
+        return hors_scenario == 0 and propres >= 1
+    if mode == "engages":
+        # Contact qui a cliqué ou répondu : il a pu recevoir plusieurs emails, mais le DERNIER
+        # envoi hors de ce scénario doit dater d'au moins RELANCE_ENGAGES_DELAI_J jours.
+        dernier = _q("""SELECT max(occurred_at) FROM email_events WHERE lower(email::text) = %(e)s
+                        AND event_type = 'sent'""", {"e": e})[0][0]
+        if propres == 0 and dernier is not None:
+            return (datetime.now(timezone.utc) - dernier).days >= RELANCE_ENGAGES_DELAI_J
+        return True if propres > 0 else dernier is None
+    if hors_scenario != 1 or premier is None:
+        return False
+    return (datetime.now(timezone.utc) - premier).days >= RELANCE_DELAI_MIN_J
+
+
 def md_suppression_jours() -> int:
     """La fenêtre de non-recontact, lue là où elle est définie — jamais recopiée."""
     import maildoso_backend as md
@@ -639,7 +761,8 @@ def _envoyer(sc: dict, noeud: dict, insc: dict, dry_run: bool = False) -> tuple[
     # de passage de TOUS les envois. On la contrôle quand même ici — mais seulement pour
     # éviter de résoudre un message et de lire une fiche pour quelqu'un qui sera refusé.
     # Ce n'est plus la garantie, c'est une économie.
-    if journal_pg.recemment_servis([insc["email"]], md_suppression_jours()):
+    relance = _relance_autorisee(sc, insc["email"])
+    if not relance and journal_pg.recemment_servis([insc["email"]], md_suppression_jours()):
         return "refuse", "contacté trop récemment"
 
     # Un canal autre que Maildoso change forcément d'adresse expéditrice : Sweego part
@@ -710,7 +833,7 @@ def _envoyer(sc: dict, noeud: dict, insc: dict, dry_run: bool = False) -> tuple[
     suivi = sc.get("suivi_ouverture")
     res = md.send_email(email, d.get("objet") or msg.get("subject") or "",
                         html=msg["html"], site=site, campaign_id=campaign_id, contact=ct,
-                        mailbox=boite, usage="mozart",
+                        mailbox=boite, usage="mozart", relance_autorisee=relance,
                         suivi_ouverture=True if suivi is None else bool(suivi))
     if not res.get("ok"):
         # Un report (boîte pleine, contact en attente de SA boîte) n'est pas un échec :
