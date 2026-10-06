@@ -149,11 +149,17 @@ def _flux(debut: str, fin: str) -> dict:
             f["emails_envoyes"] = int(c.execute(
                 "SELECT count(*) FROM maildoso_sent WHERE status = 'sent' "
                 "AND created_at >= ? AND created_at < ?", [debut, fin]).fetchone()[0])
-            f["mailnjoy_rejetes"] = int(c.execute(
-                "SELECT count(*) FROM scrappe_rejected WHERE last_seen >= ? AND last_seen < ?",
-                [debut, fin]).fetchone()[0])
-            f["en_attente_mailnjoy"] = int(c.execute(
-                "SELECT count(*) FROM scrappe_pending").fetchone()[0])
+            import acq_pg
+            _cs = acq_pg.connexion() if acq_pg.actif() else c
+            try:
+                f["mailnjoy_rejetes"] = int(_cs.execute(
+                    "SELECT count(*) FROM scrappe_rejected WHERE last_seen >= ? AND last_seen < ?",
+                    [debut, fin]).fetchone()[0])
+                f["en_attente_mailnjoy"] = int(_cs.execute(
+                    "SELECT count(*) FROM scrappe_pending").fetchone()[0])
+            finally:
+                if _cs is not c:
+                    _cs.close()
         finally:
             c.close()
     except Exception as e:  # noqa: BLE001

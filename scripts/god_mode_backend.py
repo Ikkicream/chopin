@@ -17,6 +17,23 @@ import time
 
 import duckdb
 
+
+def _conn_scrappe():
+    """Connexion pour les tables scrappe* : PostgreSQL après la bascule du lot 1."""
+    if _acq_pg():
+        import acq_pg
+        return acq_pg.connexion()
+    return _conn()
+
+
+def _acq_pg() -> bool:
+    """Bascule du lot 1 : la chaîne d'acquisition (scrappe*) vit dans PostgreSQL."""
+    try:
+        import acq_pg
+        return acq_pg.actif()
+    except Exception:  # noqa: BLE001
+        return False
+
 # DuckDB s'accorde par défaut 80 % de la RAM — mesuré à **6 Gio sur une machine qui en a
 # 7,7**. Deux processus DuckDB simultanés suffisent alors à déclencher le tueur de mémoire
 # du noyau, qui abat n'importe quoi : un test, l'API, ou le dispatch d'envoi en cours.
@@ -312,7 +329,7 @@ def validate_phone_fr(phone: str) -> bool:
 # ── Prospects (table scrappe) ─────────────────────────────────────────────────
 def add_prospect(site_code: str, data: dict) -> str:
     pid = str(uuid.uuid4())
-    c = _conn()
+    c = _conn_scrappe()
     try:
         c.execute("""INSERT INTO scrappe (id, site_code, company_name, contact_name, email, phone, sector, city, postal_code, website, source, search_query, score, status, raw_data, email_score, email_validation_reasons)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -332,6 +349,10 @@ def add_prospect(site_code: str, data: dict) -> str:
 
 # ── Pending (scrappe_pending) — Mailnjoy queue ────────────────────────────────
 def add_prospect_pending(site_code: str, data: dict) -> str:
+    # Lot 1 (06/10) : PostgreSQL dès que ACQUISITION_PG=1 — voir acq_pg.
+    if _acq_pg():
+        import acq_pg
+        return acq_pg.add_prospect_pending(site_code, data)
     """Insère un prospect dans la table temporaire scrappe_pending en attendant
     la vérification Mailnjoy. Voir specs/mailnjoy-integration-prompt.md."""
     pid = str(uuid.uuid4())
@@ -366,6 +387,10 @@ CHRONIC_AGE_DAYS = 7
 
 
 def list_pending(site_code: str = None, limit: int = 500) -> list[dict]:
+    # Lot 1 (06/10) : PostgreSQL dès que ACQUISITION_PG=1 — voir acq_pg.
+    if _acq_pg():
+        import acq_pg
+        return acq_pg.list_pending(site_code, limit)
     c = _conn()
     try:
         q = f"""SELECT id, site_code, company_name, contact_name, email, phone, sector, city,
@@ -392,6 +417,10 @@ def list_pending(site_code: str = None, limit: int = 500) -> list[dict]:
 
 
 def move_pending_to_scrappe(pending_id: str, mn_check: dict) -> str | None:
+    # Lot 1 (06/10) : PostgreSQL dès que ACQUISITION_PG=1 — voir acq_pg.
+    if _acq_pg():
+        import acq_pg
+        return acq_pg.move_pending_to_scrappe(pending_id, mn_check)
     """Déplace une ligne de scrappe_pending → scrappe (status='validated').
     La ligne pending est ENSUITE supprimée. Retourne l'id scrappe créé."""
     c = _conn()
@@ -423,6 +452,10 @@ def move_pending_to_scrappe(pending_id: str, mn_check: dict) -> str | None:
 
 
 def delete_pending(pending_id: str) -> None:
+    # Lot 1 (06/10) : PostgreSQL dès que ACQUISITION_PG=1 — voir acq_pg.
+    if _acq_pg():
+        import acq_pg
+        return acq_pg.delete_pending(pending_id)
     """Supprime définitivement une ligne pending (mailnjoy invalid ou risky)."""
     c = _conn()
     try:
@@ -432,6 +465,10 @@ def delete_pending(pending_id: str) -> None:
 
 
 def bump_pending_error(pending_id: str, err: str) -> None:
+    # Lot 1 (06/10) : PostgreSQL dès que ACQUISITION_PG=1 — voir acq_pg.
+    if _acq_pg():
+        import acq_pg
+        return acq_pg.bump_pending_error(pending_id, err)
     """Incrémente mailnjoy_attempts + stocke la dernière erreur."""
     c = _conn()
     try:
@@ -444,6 +481,10 @@ def bump_pending_error(pending_id: str, err: str) -> None:
 
 
 def count_chronic_pending(site_code: str = None) -> int:
+    # Lot 1 (06/10) : PostgreSQL dès que ACQUISITION_PG=1 — voir acq_pg.
+    if _acq_pg():
+        import acq_pg
+        return acq_pg.count_chronic_pending(site_code)
     """Lignes pending sorties de la file du drain (jamais validables en l'état)."""
     c = _conn_ro()
     try:
@@ -458,6 +499,10 @@ def count_chronic_pending(site_code: str = None) -> int:
 
 
 def retire_chronic_pending(site_code: str = None, age_days: int = CHRONIC_AGE_DAYS) -> dict:
+    # Lot 1 (06/10) : PostgreSQL dès que ACQUISITION_PG=1 — voir acq_pg.
+    if _acq_pg():
+        import acq_pg
+        return acq_pg.retire_chronic_pending(site_code, age_days)
     """Sort de `scrappe_pending` les lignes que Mailnjoy n'a jamais su valider.
 
     Elles partent au tombstone `scrappe_rejected` avec le motif
@@ -520,6 +565,10 @@ def _conn_ro():
 
 
 def email_recently_validated(email: str, days: int = 30) -> bool:
+    # Lot 1 (06/10) : PostgreSQL dès que ACQUISITION_PG=1 — voir acq_pg.
+    if _acq_pg():
+        import acq_pg
+        return acq_pg.email_recently_validated(email, days)
     """True si l'email a déjà été validé par Mailnjoy il y a moins de N jours.
     Empêche de re-checker un email récemment confirmé."""
     if not email:
@@ -540,6 +589,10 @@ def email_recently_validated(email: str, days: int = 30) -> bool:
 
 
 def email_deja_en_base(email: str) -> bool:
+    # Lot 1 (06/10) : PostgreSQL dès que ACQUISITION_PG=1 — voir acq_pg.
+    if _acq_pg():
+        import acq_pg
+        return acq_pg.email_deja_en_base(email)
     """L'adresse est-elle DÉJÀ dans le pool de contacts ?
 
     Les trois garde-fous historiques (`email_recently_validated`, `email_in_pending`,
@@ -569,6 +622,10 @@ def email_deja_en_base(email: str) -> bool:
 
 
 def email_in_pending(email: str) -> bool:
+    # Lot 1 (06/10) : PostgreSQL dès que ACQUISITION_PG=1 — voir acq_pg.
+    if _acq_pg():
+        import acq_pg
+        return acq_pg.email_in_pending(email)
     """True si l'email est déjà dans scrappe_pending (évite doublons de queue)."""
     if not email:
         return False
@@ -611,6 +668,10 @@ def _ensure_rejected_table() -> None:
 
 
 def email_rejected(email: str) -> bool:
+    # Lot 1 (06/10) : PostgreSQL dès que ACQUISITION_PG=1 — voir acq_pg.
+    if _acq_pg():
+        import acq_pg
+        return acq_pg.email_rejected(email)
     """True si l'email a déjà été rejeté (Mailnjoy risky/invalid ou drop validator).
     À consulter AVANT toute insertion pending/pool et avant tout check Mailnjoy."""
     if not email:
@@ -629,9 +690,15 @@ def mark_email_rejected(email: str, decision: str, reason: str = "", site_code: 
     """Mémorise un rejet (best-effort). Ré-appel sur le même email → bump times_seen."""
     if not email:
         return
-    _ensure_rejected_table()
     email = email.strip().lower()
+    if _acq_pg():
+        import acq_pg
+        acq_pg.mark_email_rejected(email, decision, reason, site_code)
+    else:
+        _ensure_rejected_table()
     try:
+        if _acq_pg():
+            raise StopIteration   # tombstone déjà posé dans PostgreSQL
         c = _conn()
         try:
             row = c.execute("SELECT 1 FROM scrappe_rejected WHERE email = ?", [email]).fetchone()
@@ -663,7 +730,7 @@ def mark_email_rejected(email: str, decision: str, reason: str = "", site_code: 
 
 
 def list_prospects(site_code: str, status: str = None, sector: str = None, limit: int = 500):
-    c = _conn()
+    c = _conn_scrappe()
     try:
         q = """SELECT id, site_code, company_name, contact_name, email, phone, sector, city,
                        postal_code, website, source, score, status, created_at, contacted_at,
@@ -702,7 +769,7 @@ def list_prospects(site_code: str, status: str = None, sector: str = None, limit
 
 
 def update_prospect_status(prospect_id: str, status: str, reason: str = None):
-    c = _conn()
+    c = _conn_scrappe()
     try:
         if status == "contacted":
             c.execute("UPDATE scrappe SET status=?, contacted_at=? WHERE id=?", [status, datetime.now(timezone.utc), prospect_id])
@@ -961,7 +1028,7 @@ def stats(site_code: str) -> dict:
     today = date.today()
     first_of_month = today.replace(day=1)
     first_of_year = today.replace(month=1, day=1)
-    c = _conn()
+    c = _conn_scrappe()
     try:
         # Scraped (= total prospects en table, statut validated ou sent)
         scraped_today = c.execute("SELECT COUNT(*) FROM scrappe WHERE site_code=? AND CAST(created_at AS DATE)=?", [site_code, today]).fetchone()[0]
@@ -973,7 +1040,11 @@ def stats(site_code: str) -> dict:
         sent_month = c.execute("SELECT COUNT(*) FROM scrappe WHERE site_code=? AND status='pushed_emelia' AND CAST(contacted_at AS DATE)>=?", [site_code, first_of_month]).fetchone()[0]
         sent_year = c.execute("SELECT COUNT(*) FROM scrappe WHERE site_code=? AND status='pushed_emelia' AND CAST(contacted_at AS DATE)>=?", [site_code, first_of_year]).fetchone()[0]
         sent_total = c.execute("SELECT COUNT(*) FROM scrappe WHERE site_code=? AND status='pushed_emelia'", [site_code]).fetchone()[0]
-        camp_today = c.execute("SELECT COUNT(*) FROM god_mode_campaigns WHERE site_code=? AND scheduled_date=?", [site_code, today]).fetchone()[0]
+        _cg = _conn()
+        try:
+            camp_today = _cg.execute("SELECT COUNT(*) FROM god_mode_campaigns WHERE site_code=? AND scheduled_date=?", [site_code, today]).fetchone()[0]
+        finally:
+            _cg.close()
 
         # Cleaned (nettoyés) = rejetés par le validator + supprimés par Mailnjoy.
         # Validator drops -> insérés en scrappe avec status='rejected'
@@ -1032,7 +1103,7 @@ def stats(site_code: str) -> dict:
 
 def stats_timeseries(site_code: str, date_from: date, date_to: date) -> list[dict]:
     """Pour chaque jour entre from et to, retourne {date, scraped, sent, ratio}."""
-    c = _conn()
+    c = _conn_scrappe()
     try:
         rows = c.execute("""
             SELECT

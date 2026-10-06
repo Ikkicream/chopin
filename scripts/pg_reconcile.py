@@ -66,8 +66,13 @@ def reconcilier(dry_run: bool = False) -> dict:
     try:
         cur.execute("SELECT lower(email::text) FROM contacts")
         presents = {r[0] for r in cur.fetchall()}
+        # Lot 1 (06/10) : un contact entré DIRECTEMENT par PostgreSQL (scraper) n'a pas
+        # forcément de copie dans le pool — sa copie DuckDB est best-effort. L'absence du
+        # pool ne prouve donc rien pour lui : il n'est jamais retiré d'ici.
+        cur.execute("SELECT lower(email::text) FROM contacts WHERE entre_par_pg")
+        proteges = {r[0] for r in cur.fetchall()}
 
-        a_retirer = sorted(presents - set(contacts))     # disparus du pool, et eux seuls
+        a_retirer = sorted(presents - set(contacts) - proteges)   # disparus du pool, et eux seuls
         a_creer = sorted(set(contacts) - presents)
 
         bilan = {"pool": len(contacts), "presents_avant": len(presents),
@@ -128,10 +133,15 @@ def reconcilier(dry_run: bool = False) -> dict:
               -- délibérément écarté des campagnes, et le pool ne connaît pas cette
               -- intention. Sans cette clause, le passage de 6h30 le remettrait « ok ».
               AND NOT COALESCE(est_test, false)
+              -- Lot 1 (06/10) : le drain Mailnjoy écrit son verdict dans PostgreSQL. Un
+              -- pool qui ne le connaît pas encore (ou en a un plus ancien) ne doit pas
+              -- ramener la fiche à « à vérifier ».
+              AND (mailnjoy_checked_at IS NULL
+                   OR (%s::timestamptz IS NOT NULL AND %s::timestamptz >= mailnjoy_checked_at))
               AND (etat IS DISTINCT FROM %s
                    OR global_blacklisted IS DISTINCT FROM %s
                    OR mailnjoy_decision IS DISTINCT FROM %s)
-        """, [(e, m, bl, br, dec, at, chk, em, e, bl, dec)
+        """, [(e, m, bl, br, dec, at, chk, em, at, at, e, bl, dec)
               for e, m, bl, br, dec, at, chk, em in maj], page_size=500)
 
         pg.commit()

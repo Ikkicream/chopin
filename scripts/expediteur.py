@@ -257,6 +257,23 @@ def confirmer(email_contact: str) -> bool:
         {"e": (email_contact or "").strip().lower()}) > 0
 
 
+def _en_pause_de_cadence(boites_: list[str]) -> set[str]:
+    """Boîtes ayant écrit depuis moins de `ECART_MIN_BOITE` secondes (journal PG)."""
+    if not boites_:
+        return set()
+    try:
+        from maildoso_backend import ECART_MIN_BOITE
+    except Exception:  # noqa: BLE001
+        ECART_MIN_BOITE = 240
+    lignes = _q("""
+        SELECT mailbox FROM email_events
+         WHERE event_type = 'sent' AND mailbox = ANY(%(b)s)
+         GROUP BY mailbox
+        HAVING max(occurred_at) > now() - make_interval(secs => %(s)s)""",
+        {"b": list(boites_), "s": int(ECART_MIN_BOITE)})
+    return {r[0] for r in lignes}
+
+
 def choisir(email_contact: str, site: str, disponibles: list[dict] | None = None,
             usage: str | None = None) -> dict | None:
     """La boîte à utiliser pour ce contact, maintenant. None = ne pas lui écrire aujourd'hui.
@@ -294,6 +311,12 @@ def choisir(email_contact: str, site: str, disponibles: list[dict] | None = None
         return None
 
     libres = [b for b in dispo if b["active"] and b["reste"] > 0]
+    # Jamais de PREMIÈRE attribution vers une boîte en pause de cadence (2026-10-06) :
+    # `send_email` la reporte ensuite, mais l'attribution est déjà écrite à vie. Ce
+    # matin-là, 800 contacts ont été liés à j.bernard en 3 minutes (égalité départagée
+    # par l'ordre alphabétique pendant sa pause). Toutes en pause → on attend, sans lier.
+    en_pause = _en_pause_de_cadence([b["email"] for b in libres])
+    libres = [b for b in libres if b["email"] not in en_pause]
     if not libres:
         return None
     # Moins chargée d'abord, puis plafond le plus large : à consommation égale, on remplit

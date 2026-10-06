@@ -5581,6 +5581,15 @@ def api_mailnjoy_credit():
     return {"configured": True, "credit": credit, "checked_at": datetime.now(timezone.utc).isoformat()}
 
 
+def _conn_scrappe_api():
+    """Tables scrappe* : PostgreSQL après la bascule du lot 1 (ACQUISITION_PG=1)."""
+    sys.path.insert(0, str(BASE_DIR / "scripts"))
+    import acq_pg
+    if acq_pg.actif():
+        return acq_pg.connexion()
+    return _duck(BASE_DIR / "data" / "god_mode.duckdb")
+
+
 @app.get("/api/mailnjoy/status")
 def api_mailnjoy_status():
     """Retourne l'état du module Mailnjoy : configuré ? crédit ? pending queue ?"""
@@ -5591,7 +5600,7 @@ def api_mailnjoy_status():
     if out["configured"]:
         out["credit"] = get_credit()
     try:
-        c = _duck(BASE_DIR / "data" / "god_mode.duckdb")
+        c = _conn_scrappe_api()
         out["pending_count"] = c.execute("SELECT COUNT(*) FROM scrappe_pending").fetchone()[0]
         c.close()
     except Exception:
@@ -5637,8 +5646,7 @@ def api_workflow_counters(site: str):
     Scrapés / Ajoutés / Nettoyés / Envoyés."""
     if site not in ("lcr", "mkd"):
         return {"error": "invalid site"}
-    import duckdb
-    c = _duck(BASE_DIR / "data" / "god_mode.duckdb")
+    c = _conn_scrappe_api()
     try:
         # Scrapés = tout ce qui est passé par le scraper (en pending OU en scrappe)
         scraped_pending = c.execute("SELECT COUNT(*) FROM scrappe_pending WHERE site_code = ?", [site]).fetchone()[0]
@@ -9861,11 +9869,13 @@ def api_scrape_live_activity(site: str, limit: int = 20):
                 # final manque. On recupere le VRAI nombre de contacts SAUVES (insertion au fil de
                 # l'eau, AVANT la fin), borne a la fenetre de ce run (_upper, calcule plus haut).
                 try:
-                    valid = c.execute(
+                    _cs = _conn_scrappe_api()
+                    valid = _cs.execute(
                         "SELECT (SELECT count(*) FROM scrappe_pending WHERE site_code = ? AND sector = ? "
                         "AND created_at >= ? AND created_at < ?) + (SELECT count(*) FROM scrappe "
                         "WHERE site_code = ? AND sector = ? AND created_at >= ? AND created_at < ?)",
                         [site, sector, start_at, _upper, site, sector, start_at, _upper]).fetchone()[0] or 0
+                    _cs.close()
                 except Exception:
                     valid = 0
 

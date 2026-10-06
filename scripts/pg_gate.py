@@ -62,11 +62,19 @@ ELIGIBILITE_SQL = f"""
 #
 # On ne stocke que des VERDICTS. « En repos » (120 jours) et « prêt » (SIRET trouvé) restent
 # calculés à la lecture : ils dépendent de la date, pas d'une décision.
+# Secteurs hors cible (Camille, 05/10/2026 : « banque, assurance, énergie, tech, santé… pas ma
+# cible »). Le contact n'est PAS supprimé (règle du 20/08 : on garderait sinon la porte ouverte au
+# re-scrape) : il passe « exclu », donc jamais pioché. `sectors` est du JSON dans le pool.
+SECTEURS_HORS_CIBLE = ("banque", "assurance", "energie", "tech-digital", "sante-pharma")
+_HORS_CIBLE_SQL = ("list_has_any(COALESCE(from_json(ct.sectors, '[\"VARCHAR\"]'), []::VARCHAR[]), ["
+                   + ", ".join(f"'{x}'" for x in SECTEURS_HORS_CIBLE) + "])")
+
 ETAT_SQL = f"""
     CASE
         WHEN COALESCE(ct.global_blacklisted, FALSE) THEN 'spam'
         WHEN json_extract_string(ct.mailnjoy_check, '$.decision') IS NOT NULL
          AND json_extract_string(ct.mailnjoy_check, '$.decision') <> 'valid' THEN 'ko'
+        WHEN {_HORS_CIBLE_SQL} THEN 'exclu'
         WHEN COALESCE(e.excluded, FALSE) THEN 'exclu'
         WHEN json_extract_string(ct.mailnjoy_check, '$.decision') IS NULL THEN 'a_verifier'
         WHEN json_extract_string(ct.mailnjoy_check, '$.checked_at') <
@@ -83,12 +91,13 @@ ETAT_SQL = f"""
 # `_ELIGIBLE` dans pool_pg), pas au verdict sur l'adresse. Elle y est restée intacte.
 
 # Le motif, pour qu'un « ko » soit explicable sans rouvrir la base.
-MOTIF_SQL = """
+MOTIF_SQL = f"""
     CASE
         WHEN COALESCE(ct.global_blacklisted, FALSE) THEN COALESCE(ct.blacklist_reason, 'blacklisté')
         WHEN json_extract_string(ct.mailnjoy_check, '$.decision') IS NOT NULL
          AND json_extract_string(ct.mailnjoy_check, '$.decision') <> 'valid'
             THEN 'mailnjoy: ' || json_extract_string(ct.mailnjoy_check, '$.decision')
+        WHEN {_HORS_CIBLE_SQL} THEN 'secteur hors cible'
         WHEN COALESCE(e.excluded, FALSE) THEN COALESCE(e.exclusion_reason, 'exclu data.gouv')
         ELSE NULL
     END

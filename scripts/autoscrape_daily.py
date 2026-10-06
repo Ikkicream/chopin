@@ -243,7 +243,8 @@ def _max_cibles() -> int:
     try:
         for ligne in (BASE_DIR / ".env").read_text().splitlines():
             if ligne.startswith("SCRAPE_MAX_CIBLES_JOUR="):
-                return max(1, int(ligne.split("=", 1)[1].strip() or MAX_TARGETS_PER_DAY))
+                # 0 = pas de plafond (Camille, 06/10).
+                return max(0, int(ligne.split("=", 1)[1].strip() or MAX_TARGETS_PER_DAY))
     except Exception:  # noqa: BLE001
         pass
     return MAX_TARGETS_PER_DAY
@@ -587,7 +588,7 @@ def decide(site: str = SITE, ignorer_grace: bool = False) -> dict:
         print(f"[autoscrape] quota Basile illisible ({e}) — on continue", flush=True)
 
     worked = _night_worked(st)
-    if len(worked) >= _max_cibles():
+    if _max_cibles() and len(worked) >= _max_cibles():
         periode = "de la nuit" if asb._fenetre() is not None else "du jour"
         return {"action": "skip", "why": f"quota {periode} atteint "
                                          f"({len(worked)}/{_max_cibles()} cibles)",

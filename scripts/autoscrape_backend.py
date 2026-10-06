@@ -208,7 +208,7 @@ def night_deadlines(now=None) -> tuple[float | None, float | None]:
 # ne saura pas contacter : la capacité d'envoi est de 160 emails/jour (4 boîtes × 40), soit
 # ~4 800/mois. Collecter dix fois plus produit de la donnée qui vieillit avant d'être
 # utilisée — et un contact « consommé » est gelé 120 jours.
-DEFAUT_MAX_JOUR = 1000
+DEFAUT_MAX_JOUR = 0     # 06/10 (Camille) : pas de plafond de collecte
 
 
 DEFAUT_SERPER_RESERVE = 5000
@@ -397,11 +397,26 @@ def mark_interrupted(site: str, reason: str = "") -> dict:
 
 # Réglages internes (volontairement non exposés à l'utilisateur)
 PER_CITY = 15          # objectif de contacts gardés par ville (Serper)
+# Surcharge .env (06/10, « tous les opticiens de France ») : 15 par ville laissait Paris,
+# Lyon ou Marseille à 15 fiches quand elles en comptent des centaines.
+try:
+    for _l in (Path(__file__).resolve().parent.parent / ".env").read_text().splitlines():
+        if _l.startswith("AUTOSCRAPE_PER_CITY="):
+            PER_CITY = max(1, int(_l.split("=", 1)[1].strip()))
+except Exception:  # noqa: BLE001
+    pass
 MAX_PAGES = 4          # pagination Serper max par requête
 # NB : plus de "credit floor" préemptif ni de "volume cible". Demande user (2026-06-16) :
 # on scrape EN CONTINU tant que Serper ne nous stoppe pas réellement (HTTP 429/402/403).
 # Le seul vrai signal d'arrêt = SERPER_BLOCKED_STATUS levé par god_mode_agents.serper_places.
-MAX_RUN_SECONDS = 6 * 3600  # garde-temps DUR (6 h) — anti-thread-zombie, pas une limite métier
+MAX_RUN_SECONDS = 0  # 0 = aucun garde-temps (Camille, 06/10 : une région se finit, puis on passe à la suivante).
+# Un run vraiment figé est déjà détecté par `is_stalled` (battement de cœur) et le watchdog.
+try:  # surcharge .env AUTOSCRAPE_MAX_RUN_H (06/10 : une grosse région ne tient pas en 6 h)
+    for _l in (Path(__file__).resolve().parent.parent / ".env").read_text().splitlines():
+        if _l.startswith("AUTOSCRAPE_MAX_RUN_H="):
+            MAX_RUN_SECONDS = max(0, int(_l.split("=", 1)[1].strip())) * 3600
+except Exception:  # noqa: BLE001
+    pass
 TARGET_CONTACTS = 0    # 0 = illimité (scrape tout) ; N > 0 = stop quand valid >= N
 
 # Grandes villes = 1 seule commune INSEE dans la donnée géo → on les éclate en
@@ -522,7 +537,12 @@ def run_autoscrape(site: str, sectors, region: str | None = None, dept: str | No
     # Repart d'un état "non bloqué" pour les deux sources.
     agents.SERPER_BLOCKED_STATUS = None
     bb.BASILE_BLOCKED_STATUS = None
-    basile_available = bool(bb.BASILE_KEY)
+    # Basile n'est PLUS une source de collecte (Camille, 06/10) : il parcourait le registre
+    # du département et rejetait tout ce qui n'avait pas d'email — 371 « rejetés » pour
+    # 0 gardé sur le dept 53, en brûlant du quota. L'ordre voulu : Serper trouve
+    # l'entreprise ET vérifie qu'elle a un email ; Basile ne fait qu'ENRICHIR ensuite.
+    # `AUTOSCRAPE_BASILE_SOURCE=1` dans .env rétablit l'ancien comportement.
+    basile_available = bool(bb.BASILE_KEY) and _env("AUTOSCRAPE_BASILE_SOURCE") == "1"
     # Basile peut tomber sans dire « blocked » : un 5xx ou une coupure réseau répétée
     # renvoie "error", et la collecte le rappelait alors pour chaque ville restante. Trois
     # échecs d'affilée valent un refus — on le déclare mort pour ce run plutôt que de le
@@ -535,7 +555,7 @@ def run_autoscrape(site: str, sectors, region: str | None = None, dept: str | No
     # ce que l'appelant a demandé — jamais l'inverse.
     _budget, _hard_ts = night_deadlines()
     if _budget is not None:
-        max_seconds = max(60, min(max_seconds, int(_budget)))
+        max_seconds = max(60, min(max_seconds, int(_budget)) if max_seconds else int(_budget))
         _caller_stop = should_stop
         def should_stop():  # noqa: F811 — remplace volontairement le paramètre
             return bool(_caller_stop and _caller_stop()) or time.time() >= _hard_ts
@@ -719,7 +739,7 @@ def run_autoscrape(site: str, sectors, region: str | None = None, dept: str | No
                 cum["status"] = "quota"
                 cum["message"] = f"{_motif} — arrêt jusqu'à demain."
                 break
-            if time.time() - cum["started_at"] >= max_seconds:
+            if max_seconds and time.time() - cum["started_at"] >= max_seconds:
                 cum["status"] = "timeout"
                 cum["message"] = f"Garde-temps {int(max_seconds/3600)} h atteint — arrêt ({cum['valid']} gardés)."
                 break
@@ -967,7 +987,7 @@ def run_autoscrape(site: str, sectors, region: str | None = None, dept: str | No
 
 
 def run_all_regions(site: str, sectors, target_contacts: int = TARGET_CONTACTS,
-                    progress_cb=None, should_stop=None) -> dict:
+                    progress_cb=None, should_stop=None, apres_region: str | None = None) -> dict:
     """Scrape TOUTES les régions métropole en séquence (75→84→27→…).
     Pour chaque région : tous les départements, toutes les villes ≥10k hab.
     S'arrête uniquement sur stop manuel ou blocage Serper + Basile simultané."""
@@ -975,6 +995,9 @@ def run_all_regions(site: str, sectors, target_contacts: int = TARGET_CONTACTS,
     from workflow_geo import metropole_regions
 
     regions = sorted(metropole_regions(), key=lambda r: str(r.get("code")))
+    if apres_region:
+        # Reprise (06/10) : la région interrompue vient d'être finie par `resume_stopped`.
+        regions = [r for r in regions if str(r.get("code")) > str(apres_region)]
     total = {"regions_total": len(regions), "regions_done": 0, "valid": 0,
              "status": "running", "current_region": None}
 
@@ -1144,6 +1167,8 @@ def main() -> int:
                     help="scrape toutes les régions métropole en séquence")
     ap.add_argument("--daily-retry", action="store_true",
                     help="reprend la région stoppée si Serper repasse (cron)")
+    ap.add_argument("--reprise-toutes-regions", action="store_true",
+                    help="reprend la région interrompue puis enchaîne les suivantes")
     ap.add_argument("--resume", action="store_true",
                     help="reprise manuelle du run arrêté (bouton UI) — région ou département")
     args = ap.parse_args()
@@ -1159,6 +1184,21 @@ def main() -> int:
             write_status(args.site, cur)
             print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
             return 1
+
+    if args.reprise_toutes_regions:
+        # Finit la région interrompue (villes déjà faites sautées), puis enchaîne les
+        # régions suivantes — une reprise simple s'arrêtait à la fin de la région.
+        prog = read_progress(args.site)
+        region = prog.get("region")
+        out = resume_stopped(args.site)
+        print(json.dumps(out, ensure_ascii=False), flush=True)
+        sp_ = stop_path(args.site)
+        if sp_.exists() or not region:
+            return 0
+        run_all_regions(args.site, prog.get("sectors") or [], target_contacts=0,
+                        progress_cb=lambda st: write_status(args.site, st),
+                        should_stop=lambda: sp_.exists(), apres_region=region)
+        return 0
 
     if args.daily_retry:
         try:

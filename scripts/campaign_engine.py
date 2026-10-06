@@ -1092,9 +1092,24 @@ def dispatch_due(today: _date | None = None) -> dict:
         credit_alerts.check_and_alert()
     except Exception:  # noqa: BLE001
         pass
+    # Un seul dispatch à la fois (2026-10-06) : un lot vivant dure des heures (cadence
+    # étalée sur la fenêtre), et le cron repasse toutes les 30 min. Sans verrou, chaque
+    # passage relançait en parallèle les campagnes encore à 0. Le verrou tombe tout seul
+    # si le process meurt.
+    import fcntl
+    _verrou = open("/tmp/genesis-campaign-dispatch.lock", "w")
+    try:
+        fcntl.flock(_verrou, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return {"ok": True, "dispatched": 0, "results": [], "note": "dispatch déjà en cours"}
+    # File d'attente : la campagne la plus proche de la fin passe d'abord, les suivantes
+    # prennent la capacité restante des boîtes — et toute la place quand elle se termine
+    # (Camille, 06/10 : « quand opticien est fini, passer aux autres automatiquement »).
     ids = [r[0] for r in _lire(
         "SELECT COALESCE(legacy_id, id::text) FROM campaigns "
-        "WHERE status IN ('scheduled','running') AND schedule_start <= %s", [today])]
+        "WHERE status IN ('scheduled','running') AND schedule_start <= %s "
+        "ORDER BY GREATEST(COALESCE(target_size,0) - COALESCE(sent_count,0), 0), created_at",
+        [today])]
     results = []
     for cid in ids:
         try:

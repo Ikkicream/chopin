@@ -265,6 +265,28 @@ def classify_response(raw: dict) -> str:
 # ──────────────────────────────────────────────────────────────────────────────
 # Pipeline drain : appelle Mailnjoy pour tout ce qui est en scrappe_pending
 # ──────────────────────────────────────────────────────────────────────────────
+def _verdict_sur_la_fiche(email: str, mn_check: dict) -> None:
+    """Le verdict « valid » atterrit sur la FICHE (06/10). Il ne quittait jamais `scrappe` :
+    la fiche restait « à vérifier » et le nettoyage de nuit repayait un crédit Mailnjoy
+    pour revérifier la même adresse. PostgreSQL d'abord, copie du pool DuckDB best-effort
+    (sinon `pg_reconcile` la réalignerait sur un pool qui ne sait rien)."""
+    try:
+        import acq_pg
+        acq_pg.appliquer_verdict(email, mn_check)
+    except Exception as e:  # noqa: BLE001
+        print(f"[mailnjoy] verdict non porté dans PostgreSQL ({email}) : {e}", flush=True)
+    try:
+        import contacts_pool_backend as _cpb
+        c = _cpb._conn()
+        try:
+            c.execute("UPDATE contacts SET mailnjoy_check = ? WHERE lower(email) = ?",
+                      [json.dumps(mn_check), (email or "").strip().lower()])
+        finally:
+            c.close()
+    except Exception as e:  # noqa: BLE001
+        print(f"[mailnjoy] verdict non porté dans le pool ({email}) : {e}", flush=True)
+
+
 def check_pending_queue(site_code: str | None = None, delay_ms: int = 200, max_rows: int = 200) -> dict:
     """Draine la table scrappe_pending pour un site (ou tous).
 
@@ -341,6 +363,7 @@ def check_pending_queue(site_code: str | None = None, delay_ms: int = 200, max_r
             pass
         if result["decision"] == "valid":
             gm.move_pending_to_scrappe(pid, mn_check=mn_check)
+            _verdict_sur_la_fiche(email, mn_check)
             stats["valid"] += 1
         elif result["decision"] == "risky":
             _log_deletion(email, "risky", result.get("raw") or {}, "kill par décision user 2026-05-22")

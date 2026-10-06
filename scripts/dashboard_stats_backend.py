@@ -605,7 +605,8 @@ def daily_scraping_stats(site: str, days: int = 7) -> dict:
     jours, idx = _day_skeleton(days)
     depuis = jours[-1].astimezone(timezone.utc).replace(tzinfo=None)
 
-    c = _god()
+    import acq_pg
+    c = acq_pg.connexion() if acq_pg.actif() else _god()
     try:
         _bucket(c.execute(
             "SELECT created_at FROM scrappe WHERE site_code = ? AND created_at >= ?",

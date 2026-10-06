@@ -478,7 +478,8 @@ def performance(
     s_wsql = " AND ".join(s_where)
 
     from duck_ouverture import ouvrir as _ouvrir
-    c = _ouvrir(_GOD_DB)
+    import acq_pg as _acqm
+    c = _acqm.connexion() if _acqm.actif() else _ouvrir(_GOD_DB)
     try:
         scrape_by_sector = {
             row[0]: {"scraped": row[1], "qualified": row[2]}
@@ -563,7 +564,8 @@ def performance(
         # Join cross-DB simplifié : on récupère les emails sent par ville depuis scrappe (qui a city),
         # puis on hydrate via acquisition_contacts par email pour les statuts.
         from duck_ouverture import ouvrir as _ouvrir
-        scs = _ouvrir(_GOD_DB)
+        import acq_pg as _acqm
+        scs = _acqm.connexion() if _acqm.actif() else _ouvrir(_GOD_DB)
         try:
             rows = scs.execute(f"""
                 SELECT city, dept_code, email FROM scrappe
