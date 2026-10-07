@@ -114,7 +114,18 @@ COLS = [
 ]
 
 
+def _pool_pg() -> bool:
+    """Lot 2 (07/10) : l'enrichissement s'écrit dans PostgreSQL (pool_ecriture_pg)."""
+    try:
+        import pool_ecriture_pg
+        return pool_ecriture_pg.actif()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def ensure_enrichment_table() -> None:
+    if _pool_pg():
+        return   # la table PostgreSQL existe, ses colonnes sont posées par pool_ecriture_pg
     for attempt in range(WRITE_RETRY):
         try:
             c = duckdb.connect(str(POOL_DB))
@@ -427,6 +438,12 @@ def fetch_worklist(limit: int | None, rebuild: bool) -> list[dict]:
         ORDER BY c.updated_at DESC
         {f'LIMIT {int(limit)}' if limit else ''}
     """
+    if _pool_pg():
+        import pool_pg
+        rows = pool_pg._q(q.replace("ORDER BY c.updated_at DESC",
+                                    "ORDER BY c.updated_at DESC NULLS LAST"), {})
+        return [dict(zip(["id", "societe", "city", "postal_code", "dept_code"],
+                         (str(r[0]),) + tuple(r[1:]))) for r in rows]
     c = duckdb.connect(str(POOL_DB), read_only=True)
     try:
         rows = c.execute(q).fetchall()
@@ -438,6 +455,11 @@ def fetch_worklist(limit: int | None, rebuild: bool) -> list[dict]:
 def flush_batch(batch: list[dict]) -> None:
     """INSERT OR REPLACE d'un lot. Retry si lock (écriture concurrente du pool)."""
     if not batch:
+        return
+    if _pool_pg():
+        import pool_ecriture_pg as _pep
+        for row in batch:
+            _pep.upsert_enrichment(row)
         return
     placeholders = ",".join(["?"] * len(COLS))
     sql = f"INSERT OR REPLACE INTO contact_enrichment ({','.join(COLS)}) VALUES ({placeholders})"

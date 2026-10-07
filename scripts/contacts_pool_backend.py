@@ -200,8 +200,34 @@ def _connect_with_retry(read_only: bool = False, attempts: int = 8, sleep_s: flo
 
 
 def _conn(read_only: bool = False) -> duckdb.DuckDBPyConnection:
+    if _pool_pg():
+        _trace_residuel(read_only)
     _ensure_schema()
     return _connect_with_retry(read_only=read_only)
+
+
+def _pool_pg() -> bool:
+    """Lot 2 (07/10) : le pool vit dans PostgreSQL — voir pool_ecriture_pg."""
+    try:
+        import pool_ecriture_pg
+        return pool_ecriture_pg.actif()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _trace_residuel(read_only: bool) -> None:
+    """Après la bascule, toute ouverture de contacts.duckdb est un chemin oublié : on la
+    journalise (appelant + mode) pour la porter, sans casser la fonction qui la fait."""
+    try:
+        import traceback
+        pile = [f"{Path(f.filename).name}:{f.lineno}:{f.name}"
+                for f in traceback.extract_stack()[:-2]
+                if "contacts_pool_backend" not in f.filename][-3:]
+        with open(BASE_DIR / "logs" / "duckdb_residuel.log", "a") as fh:
+            fh.write(f"{datetime.now(timezone.utc).isoformat()} "
+                     f"{'lecture' if read_only else 'ECRITURE'} {' > '.join(pile)}\n")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _now() -> datetime:
@@ -272,6 +298,9 @@ def _maybe_parse(v):
 # ──────────────────────────────────────────────────────────────────────────────
 def find_by_email_global(email: str) -> dict | None:
     """Retourne le contact (sans historique site) ou None."""
+    if _pool_pg():
+        import pool_ecriture_pg as _pep
+        return _pep.find_by_email_global(email)
     email = _normalize_email(email)
     if not email:
         return None
@@ -318,6 +347,9 @@ def create_in_pool(data: dict, primary_source: str | None = None,
             print(f"[pool] extraction du prénom indisponible : {type(e).__name__}: {e}",
                   flush=True)
 
+    if _pool_pg():
+        import pool_ecriture_pg as _pep
+        return _pep.create_in_pool(data, primary_source)
     c = conn or _conn()
     own_conn = conn is None
     try:
@@ -389,6 +421,9 @@ def create_in_pool(data: dict, primary_source: str | None = None,
 
 def set_global_blacklist(email: str, reason: str = "") -> bool:
     """Marque un contact comme blacklisté globalement (UNSUBSCRIBE / BOUNCE depuis n'importe quel site)."""
+    if _pool_pg():
+        import pool_ecriture_pg as _pep
+        return _pep.set_global_blacklist(email, reason)
     email = _normalize_email(email)
     if not email:
         return False
@@ -416,6 +451,9 @@ def set_global_blacklist(email: str, reason: str = "") -> bool:
 # Contact site history
 # ──────────────────────────────────────────────────────────────────────────────
 def get_history_for_site(contact_id: str, site_code: str) -> dict | None:
+    if _pool_pg():
+        import pool_ecriture_pg as _pep
+        return _pep.get_history_for_site(contact_id, site_code)
     c = _conn(read_only=True)
     try:
         cols = [r[1] for r in c.execute("PRAGMA table_info(contact_site_history)").fetchall()]
@@ -439,6 +477,9 @@ def upsert_site_history(contact_id: str, site_code: str, state: str = "cold_emai
     """Crée ou met à jour la row contact_site_history (contact_id, site_code).
 
     `conn` permet de réutiliser une connexion (import en masse)."""
+    if _pool_pg():
+        import pool_ecriture_pg as _pep
+        return _pep.upsert_site_history(contact_id, site_code, state, source, account_id, by, note)
     c = conn or _conn()
     own_conn = conn is None
     try:
@@ -478,6 +519,9 @@ def change_state_for_site(contact_id: str, site_code: str, new_state: str,
                           by: str = "system", note: str = "") -> bool:
     """Update state in contact_site_history (avec règle STATE_RANK).
     Si la row n'existe pas, on la crée."""
+    if _pool_pg():
+        import pool_ecriture_pg as _pep
+        return _pep.change_state_for_site(contact_id, site_code, new_state, by, note)
     if not contact_id or not site_code:
         return False
     existing = get_history_for_site(contact_id, site_code)
@@ -526,6 +570,8 @@ def suppress(email: str, site_code: str = "", campaign_id: str = "",
     Appelé à CHAQUE envoi réussi. Idempotent : un nouvel envoi repousse la date de
     libération de `SUPPRESSION_DAYS` jours à partir du dernier email reçu.
     """
+    if _pool_pg():
+        return   # la fenêtre de 120 jours se déduit du journal (v_suppression)
     em = _normalize_email(email)
     if not em:
         return
@@ -564,6 +610,8 @@ def _suppress_conn(c, em: str, site_code: str, campaign_id: str,
 
 def is_suppressed(email: str) -> bool:
     """True si l'adresse a reçu un email il y a moins de SUPPRESSION_DAYS jours."""
+    if _pool_pg():
+        return _pg().is_suppressed(email)
     if _pg_reads():
         return _pg().is_suppressed(email)
     em = _normalize_email(email)
@@ -583,6 +631,8 @@ def is_suppressed(email: str) -> bool:
 
 def filter_suppressed(emails: list[str]) -> set[str]:
     """Sous-ensemble des adresses actuellement bloquées (une seule requête pour un lot)."""
+    if _pool_pg():
+        return _pg().filter_suppressed(emails)
     if _pg_reads():
         return _pg().filter_suppressed(emails)
     ems = [_normalize_email(e) for e in emails if e]
@@ -610,6 +660,8 @@ def release_expired() -> int:
     Hygiène/lisibilité seulement : les requêtes de pioche filtrent déjà sur `last_sent_at`,
     la libération est donc automatique même si personne n'appelle cette fonction.
     """
+    if _pool_pg():
+        return 0   # rien à libérer : v_suppression est calculée
     c = _conn()
     try:
         n = c.execute(
@@ -630,6 +682,8 @@ def release_expired() -> int:
 
 def suppression_stats() -> dict:
     """Compteurs de la base repoussoir pour l'UI/monitoring."""
+    if _pool_pg():
+        return _pg().suppression_stats()
     if _pg_reads():
         return _pg().suppression_stats()
     c = _conn(read_only=True)
@@ -669,6 +723,9 @@ def mark_pushed_to_emelia(contact_id: str, site_code: str, campaign_id: str,
     il ne doit plus dépendre de la disponibilité d'un fichier DuckDB. Le cooldown du pool
     reste posé juste après, mais il n'est plus le seul rempart.
     """
+    if _pool_pg():
+        import pool_ecriture_pg as _pep
+        return _pep.mark_pushed_to_emelia(contact_id, site_code, campaign_id, emelia_contact_id, email, mailbox, modele)
     journalise = False
     if email:
         # `mailbox` : l'adresse expéditrice. Elle doit voyager jusqu'au journal — c'est
@@ -724,6 +781,9 @@ def mark_pushed_to_emelia(contact_id: str, site_code: str, campaign_id: str,
 def record_emelia_event(contact_id: str, site_code: str, event_type: str,
                         event_date: datetime | None = None) -> None:
     """Appelé par le webhook handler après réception d'un event SENT/OPENED/CLICKED/REPLIED/BOUNCED/UNSUBSCRIBED."""
+    if _pool_pg():
+        import pool_ecriture_pg as _pep
+        return _pep.record_emelia_event(contact_id, site_code, event_type, event_date)
     col_map = {
         "SENT":         "email_sent_at",
         "OPENED":       "emelia_opened_at",
@@ -1185,6 +1245,9 @@ def record_engagement(site_code: str, email: str, kind: str, channel: str,
     quel que soit le canal (emelia/sweego/maildoso). Ne garde que la date LA PLUS
     RÉCENTE. Un clic implique aussi une ouverture. `only_if_null` : ne pose la date
     que si aucune n'existe (utilisé quand la vraie date d'événement est inconnue)."""
+    if _pool_pg():
+        import pool_ecriture_pg as _pep
+        return _pep.record_engagement(site_code, email, kind, channel, at, only_if_null, proxy)
     if kind not in ("open", "click") or not email or "@" not in email:
         return False
     at = str(at or _now().isoformat())
@@ -1676,3 +1739,30 @@ def check_pool_depletion(site_code: str, sectors: list[str], threshold: int = 10
         if n < threshold:
             out.append({"sector": s, "available": n})
     return out
+
+
+# ── Lot 2 (07/10) : en mode POOL_PG, les lectures passent par PostgreSQL ─────────
+# Les versions PostgreSQL existent dans `pool_pg`, mêmes signatures. Branchées ici, en un
+# seul endroit, plutôt que dans chaque fonction : une lecture oubliée retomberait en
+# silence sur un contacts.duckdb qui n'est plus écrit.
+def _vers_pg(nom):
+    origine = globals()[nom]
+
+    def lecture(*a, **k):
+        if _pool_pg():
+            try:
+                return getattr(_pg(), nom)(*a, **k)
+            except TypeError as e:
+                print(f"[pool] {nom} : signature PostgreSQL incompatible ({e}) — repli DuckDB",
+                      flush=True)
+        return origine(*a, **k)
+    lecture.__name__ = nom
+    lecture.__doc__ = origine.__doc__
+    return lecture
+
+
+for _nom in ("count_contacts_for_site", "compter_par_etape", "vision_contacts",
+             "list_contacts_for_site", "engagement_par_canal", "filter_values_for_site",
+             "stats_for_site", "enrichment_stats", "pick_for_campaign",
+             "count_available_for_sector", "pool_sectors", "check_pool_depletion"):
+    globals()[_nom] = _vers_pg(_nom)

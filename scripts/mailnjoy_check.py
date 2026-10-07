@@ -79,6 +79,12 @@ def _delete_unverified_pool_copy(email: str) -> None:
     if not email:
         return
     try:
+        import pool_ecriture_pg as _pep
+        if _pep.actif():
+            return   # Lot 2 : PostgreSQL garde la fiche, marquée « ko » — on ne supprime plus
+    except Exception:  # noqa: BLE001
+        pass
+    try:
         import duckdb
         c = duckdb.connect(str(BASE_DIR / "data" / "contacts.duckdb"))
         try:
@@ -108,6 +114,12 @@ def _delete_errored_pool_copy(email: str) -> int:
     """
     if not email:
         return 0
+    try:
+        import pool_ecriture_pg as _pep
+        if _pep.actif():
+            return 0   # Lot 2 : PostgreSQL garde la fiche, marquée « ko » — on ne supprime plus
+    except Exception:  # noqa: BLE001
+        pass
     try:
         import duckdb
         c = duckdb.connect(str(BASE_DIR / "data" / "contacts.duckdb"))
@@ -276,6 +288,9 @@ def _verdict_sur_la_fiche(email: str, mn_check: dict) -> None:
     except Exception as e:  # noqa: BLE001
         print(f"[mailnjoy] verdict non porté dans PostgreSQL ({email}) : {e}", flush=True)
     try:
+        import pool_ecriture_pg as _pep
+        if _pep.actif():
+            return   # Lot 2 : la fiche PostgreSQL est la seule — déjà à jour ci-dessus
         import contacts_pool_backend as _cpb
         c = _cpb._conn()
         try:
