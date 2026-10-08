@@ -32,6 +32,13 @@ import duckdb
 def ouvrir(chemin, tentatives: int = 6, pause_s: float = 0.25):
     """Ouvre `chemin` en lecture-écriture, avec ré-essais, puis en lecture seule en dernier
     recours. Lève la dernière erreur si tout échoue."""
+    # Lot 3 (08/10) : god_mode.duckdb est servi par PostgreSQL quand GODMODE_PG=1.
+    try:
+        import duck_pg
+        if duck_pg._est_god(chemin) and duck_pg.actif():
+            return duck_pg.ConnexionDuckPG()
+    except ImportError:
+        pass
     derniere: Exception | None = None
     for i in range(tentatives):
         try:

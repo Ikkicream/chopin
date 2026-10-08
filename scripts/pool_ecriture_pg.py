@@ -408,6 +408,15 @@ def upsert_enrichment(d: dict) -> None:
 
 
 # ── Reprise de l'existant DuckDB ──────────────────────────────────────────────
+def _uuid_valide(v) -> bool:
+    import uuid as _u
+    try:
+        _u.UUID(str(v))
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def copier_depuis_duckdb() -> dict:
     """Aligne PostgreSQL sur le pool DuckDB, une dernière fois. Idempotent.
 
@@ -422,7 +431,19 @@ def copier_depuis_duckdb() -> dict:
     import psycopg2.extras
     import contacts_pool_backend as cpb
     import acq_pg
-    duck = cpb._conn(read_only=True)
+    def _duck_frais():
+        # Une connexion NEUVE par étape, mémoire élargie, un seul fil : le 07/10 la lecture
+        # de l'historique par site a saturé les 1,8 Go alloués après celle des contacts.
+        d = cpb._conn(read_only=True)
+        for reglage in ("SET memory_limit = '3GB'", "SET threads = 1",
+                        "SET preserve_insertion_order = false"):
+            try:
+                d.execute(reglage)
+            except Exception:  # noqa: BLE001
+                pass
+        return d
+
+    duck = _duck_frais()
     bilan = {}
     try:
         dsn = [l.split("=", 1)[1].strip() for l in (BASE_DIR / ".env").read_text().splitlines()
@@ -480,16 +501,28 @@ def copier_depuis_duckdb() -> dict:
         bilan["contacts_ajoutes"] = n
 
         # 2. contact_sites
+        duck.close()
+        duck = _duck_frais()
         csh_cols = ("contact_id", "site_code", "account_id", "state", "source",
                     "added_to_site_at", "state_history", "last_action_at", "emelia_campaign_id",
                     "emelia_contact_id", "email_sent_at", "emelia_opened_at", "emelia_clicked_at",
                     "emelia_replied_at", "emelia_bounced_at", "emelia_unsubscribed_at",
                     "last_contacted_by_site_at", "notes", "last_opened_at", "last_clicked_at",
                     "last_open_channel", "last_click_channel")
-        rows = duck.execute(f"SELECT {', '.join(csh_cols)} FROM contact_site_history").fetchall()
+        cur_d = duck.execute(f"SELECT {', '.join(csh_cols)} FROM contact_site_history")
+        rows = []
+        while True:
+            paquet = cur_d.fetchmany(2000)
+            if not paquet:
+                break
+            rows.extend(paquet)
         data = []
+        ecartes = 0
         for r in rows:
             d = dict(zip(csh_cols, r))
+            if not _uuid_valide(d.get("contact_id")):
+                ecartes += 1          # lignes de test (« id-inexistant ») : sans objet
+                continue
             d["state_history"] = acq_pg._j(d.get("state_history")) or "[]"
             data.append(tuple(d[c] for c in csh_cols))
         cur.execute("CREATE TEMP TABLE _csh (LIKE contact_sites INCLUDING DEFAULTS) ON COMMIT DROP")
@@ -534,12 +567,16 @@ def copier_depuis_duckdb() -> dict:
         pg.commit()
 
         # 3. contact_enrichment
+        duck.close()
+        duck = _duck_frais()
         ecols = [d[0] for d in duck.execute("SELECT * FROM contact_enrichment LIMIT 0").description]
         garde = [c for c in _COLS_ENR if c in ecols]
         rows = duck.execute(f"SELECT {', '.join(garde)} FROM contact_enrichment").fetchall()
         data = []
         for r in rows:
             d = dict(zip(garde, r))
+            if not _uuid_valide(d.get("contact_id")):
+                continue
             if "raw" in d:
                 d["raw"] = acq_pg._j(d["raw"])
             data.append(tuple(d[c] for c in garde))
@@ -561,6 +598,8 @@ def copier_depuis_duckdb() -> dict:
         pg.commit()
 
         # 4. Base repoussoir
+        duck.close()
+        duck = _duck_frais()
         sup = duck.execute("""SELECT email, last_sent_at, site_code FROM email_suppression
                               WHERE contactable = 0""").fetchall()
         cur.execute("SELECT email::text FROM v_suppression")
@@ -603,6 +642,11 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "etat"
     if cmd == "schema":
         creer_schema(); print(json.dumps(etat(), default=str))
+    elif cmd == "etats":
+        # Réapplique la règle d'état (acq_pg.ETAT_PG) à toutes les fiches.
+        _ecrire(f"""UPDATE contacts ct SET etat = {_etat_sql()}, etat_at = now()
+                    WHERE NOT ct.est_test AND ct.etat IS DISTINCT FROM {_etat_sql()}""")
+        print(json.dumps(etat(), default=str))
     elif cmd == "copier":
         print(json.dumps(copier_depuis_duckdb(), default=str))
         print(json.dumps(etat(), default=str))

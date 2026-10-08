@@ -290,3 +290,128 @@ def run_cleanup_drain(mode: str, site: str = "lcr", days: int = 180,
 
     _log(site, "cleanup_drain", "-", cum, True)
     return cum
+
+
+# ── Lot 2 (07/10) : le pool est dans PostgreSQL ────────────────────────────────
+# Mêmes fonctions, mêmes retours. Une différence voulue : une adresse invalide n'est plus
+# SUPPRIMÉE mais marquée « ko » (décision du 20/08 : on garde la mémoire d'avoir écarté
+# quelqu'un, sinon on le re-scrape trois semaines plus tard). Le tombstone est posé aussi.
+def _pool_pg() -> bool:
+    try:
+        import pool_ecriture_pg
+        return pool_ecriture_pg.actif()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _q(sql, params=None):
+    import pool_pg
+    return pool_pg._q(sql, params or {})
+
+
+_NON_BL = "NOT COALESCE(global_blacklisted, false)"
+
+
+def _pg_count_unverified() -> int:
+    return int(_q(f"SELECT count(*) FROM contacts WHERE mailnjoy_decision IS NULL AND {_NON_BL}")[0][0])
+
+
+def _pg_count_stale(days: int = 180) -> int:
+    return int(_q(f"""SELECT count(*) FROM contacts WHERE mailnjoy_checked_at IS NOT NULL
+                      AND mailnjoy_checked_at < now() - make_interval(days => %(d)s)
+                      AND {_NON_BL}""", {"d": int(days)})[0][0])
+
+
+def _pg_list_pool(limit: int = 500) -> list[dict]:
+    rows = _q(f"""SELECT id::text, email::text, societe, COALESCE(primary_source, ''),
+                         created_at, mailnjoy_check, COALESCE(global_blacklisted, false)
+                  FROM contacts ORDER BY created_at DESC NULLS LAST LIMIT %(n)s""",
+              {"n": int(limit)})
+    return [{"id": r[0], "email": r[1], "societe": r[2] or "", "source": r[3] or "",
+             "created_at": str(r[4]) if r[4] else "", "mailnjoy_check": _parse_mn(r[5]),
+             "blacklisted": bool(r[6])} for r in rows]
+
+
+def _pg_list_for_cleanup(mode: str, days: int = 180, limit: int = 200) -> list[dict]:
+    if mode == "unverified":
+        cond = "mailnjoy_decision IS NULL"
+    elif mode == "error":
+        cond = "mailnjoy_decision IS NOT NULL AND mailnjoy_decision <> 'valid'"
+    else:
+        cond = ("mailnjoy_checked_at IS NOT NULL "
+                "AND mailnjoy_checked_at < now() - make_interval(days => %(d)s)")
+    rows = _q(f"SELECT id::text, email::text FROM contacts WHERE {cond} AND {_NON_BL} "
+              f"AND NOT est_test LIMIT %(n)s", {"d": int(days), "n": int(limit)})
+    return [{"id": r[0], "email": r[1]} for r in rows]
+
+
+def _pg_run_cleanup(mode: str, site: str = "lcr", days: int = 180, limit: int = 200,
+                    progress_cb=None, should_stop=None, source: str = "manual") -> dict:
+    from acquisition_backend import _validate_address  # type: ignore
+    import acq_pg
+    import god_mode_backend as _gm
+    targets = _pg_list_for_cleanup(mode=mode, days=days, limit=limit)
+    stats = {"mode": mode, "total": len(targets), "valid": 0, "removed": 0, "skipped": 0,
+             "errors": 0, "stopped": False, "source": source}
+
+    def _emit(processed, email):
+        if progress_cb:
+            try:
+                progress_cb(stats, processed, email)
+            except Exception:  # noqa: BLE001
+                pass
+
+    _emit(0, None)
+    for i, t in enumerate(targets, start=1):
+        if should_stop and should_stop():
+            stats["stopped"] = True
+            break
+        email = t["email"]
+        try:
+            try:
+                v = _validate_address(email)
+            except Exception as e:  # noqa: BLE001
+                stats["errors"] += 1
+                _log(site, "cleanup_error", email, {"mode": mode, "err": str(e)}, False, str(e))
+                continue
+            if not v.get("ok"):
+                # Marquée « ko » (via le tombstone → pg_sync.sync_rejet), jamais supprimée.
+                _gm.mark_email_rejected(email, v.get("decision") or "invalid",
+                                        v.get("reason") or "", site)
+                if v.get("mailnjoy_check"):
+                    acq_pg.appliquer_verdict(email, v["mailnjoy_check"])
+                stats["removed"] += 1
+                _log(site, "cleanup_removed", email,
+                     {"mode": mode, "decision": v.get("decision"), "reason": v.get("reason"),
+                      "marque_ko": True}, True)
+                continue
+            mnc = v.get("mailnjoy_check")
+            if mnc is None:
+                stats["skipped"] += 1
+                continue
+            acq_pg.appliquer_verdict(email, mnc)
+            stats["valid"] += 1
+            _log(site, "cleanup_validated", email,
+                 {"mode": mode, "result": mnc.get("result"), "decision": mnc.get("decision")}, True)
+        except Exception as e:  # noqa: BLE001
+            stats["errors"] += 1
+            _log(site, "cleanup_error", email, {"err": str(e)}, False, str(e))
+        finally:
+            _emit(i, email)
+    _log(site, "cleanup_batch", "-", stats, True)
+    return stats
+
+
+def _bascule(nom: str, version_pg):
+    origine = globals()[nom]
+
+    def f(*a, **k):
+        return version_pg(*a, **k) if _pool_pg() else origine(*a, **k)
+    f.__name__, f.__doc__ = nom, origine.__doc__
+    return f
+
+
+for _n, _v in (("count_unverified", _pg_count_unverified), ("count_stale", _pg_count_stale),
+               ("list_pool", _pg_list_pool), ("list_for_cleanup", _pg_list_for_cleanup),
+               ("run_cleanup", _pg_run_cleanup)):
+    globals()[_n] = _bascule(_n, _v)

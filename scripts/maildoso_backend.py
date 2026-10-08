@@ -82,7 +82,7 @@ def api_stats() -> dict:
 
 # ── Table mailboxes ──────────────────────────────────────────────────────────────
 def _conn():
-    return duckdb.connect(str(GOD_DB))
+    return __import__("duck_pg").connecter(str(GOD_DB))
 
 
 def _ensure_tables():

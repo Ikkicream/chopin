@@ -421,7 +421,7 @@ def analyze(file_path: str, site: str, filename: str = "") -> dict:
 
 def _load_existing_emails() -> set[str]:
     import contacts_pool_backend as pool
-    c = pool._conn(read_only=True)
+    c = pool.connexion_lecture()   # PostgreSQL en mode POOL_PG (lot 2)
     try:
         rows = c.execute("SELECT email FROM contacts").fetchall()
     finally:
@@ -474,7 +474,9 @@ def commit_import(import_id: str, site: str):
     seen: set[str] = set()
     added = updated = skipped = errors = 0
 
-    c = pool._conn()
+    # Lot 2 : en mode POOL_PG, pas de connexion DuckDB ouverte pour toute la durée de
+    # l'import — create_in_pool / upsert_site_history écrivent dans PostgreSQL.
+    c = None if pool._pool_pg() else pool._conn()
     try:
         for i, r in enumerate(rows, start=1):
             email = (r[email_idx].strip().lower() if email_idx is not None and email_idx < len(r) else "")
@@ -508,7 +510,8 @@ def commit_import(import_id: str, site: str):
                        "message": f"Insertion {i} / {total}…",
                        "done": i, "total": total}
     finally:
-        c.close()
+        if c is not None:
+            c.close()
 
     yield {"step": "done", "pct": 100, "added": added, "updated": updated,
            "skipped": skipped, "errors": errors, "total": total,

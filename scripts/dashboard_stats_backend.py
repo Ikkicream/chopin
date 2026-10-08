@@ -60,6 +60,17 @@ def _brider(c):
 BASE_DIR = Path(__file__).resolve().parent.parent
 GOD_DB = BASE_DIR / "data" / "god_mode.duckdb"
 POOL_DB = BASE_DIR / "data" / "contacts.duckdb"
+
+
+def _pool_lecture():
+    """Lecture du pool : PostgreSQL en mode POOL_PG (lot 2, 07/10), DuckDB sinon."""
+    try:
+        import contacts_pool_backend as _cpb
+        if _cpb._pool_pg():
+            return _cpb.connexion_lecture()
+    except Exception:  # noqa: BLE001
+        pass
+    return _connect(POOL_DB)
 PARIS = ZoneInfo("Europe/Paris")
 
 _MOIS = ["janv.", "févr.", "mars", "avr.", "mai", "juin",
@@ -153,6 +164,9 @@ def _connect(path, attempts: int = 8, sleep_s: float = 0.3):
     page Campagnes qui tombe. La lecture seule reste en second, pour les usages hors API
     (CLI, inventaire) où rien d'autre n'est ouvert.
     """
+    import duck_pg as _dpg   # lot 3 (08/10)
+    if _dpg._est_god(path) and _dpg.actif():
+        return _dpg.ConnexionDuckPG()
     last = None
     for i in range(attempts):
         for read_only in (False, True):
@@ -371,7 +385,7 @@ def daily_email_stats(site: str, days: int = 7) -> dict:
     prospects = _prospects_du_site(site)
     emelia_rows: list = []
     try:
-        pool = _connect(POOL_DB)
+        pool = _pool_lecture()
         try:
             # Ces deux lectures ne servent QUE de repli : quand la cohorte a répondu,
             # leurs résultats sont écrasés plus bas. Les faire quand même coûtait deux
@@ -522,7 +536,7 @@ def performance_par_canal(site: str) -> dict:
     prospects: set = _prospects_du_site(site)
     engagement: dict = {}
     try:
-        pool = _connect(POOL_DB)
+        pool = _pool_lecture()
         try:
             if not prospects:
                 prospects = {r[0] for r in pool.execute(
@@ -623,7 +637,7 @@ def daily_scraping_stats(site: str, days: int = 7) -> dict:
     # Entrées réelles dans le pool : c'est le seul chiffre qui compte vraiment, car un email
     # déjà connu est validé sans rien ajouter. L'écart avec `valides` est le taux de doublon.
     try:
-        pool = _connect(POOL_DB)
+        pool = _pool_lecture()
         try:
             _bucket(pool.execute(
                 "SELECT added_to_site_at FROM contact_site_history "

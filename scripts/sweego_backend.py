@@ -242,7 +242,7 @@ def msp_stats() -> dict:
 
 # ── Suivi local des campagnes Sweego ────────────────────────────────────────────
 def _conn():
-    return duckdb.connect(str(GOD_DB))
+    return __import__("duck_pg").connecter(str(GOD_DB))
 
 
 def _ensure_table():

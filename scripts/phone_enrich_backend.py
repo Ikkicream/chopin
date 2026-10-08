@@ -30,6 +30,9 @@ def _log(msg: str) -> None:
 
 
 def _connect(p: Path, read_only: bool = False, tries: int = 12):
+    import duck_pg as _dpg   # lot 3 (08/10)
+    if _dpg._est_god(p) and _dpg.actif():
+        return _dpg.ConnexionDuckPG()
     for _ in range(tries):
         try:
             return duckdb.connect(str(p), read_only=read_only)
@@ -40,7 +43,23 @@ def _connect(p: Path, read_only: bool = False, tries: int = 12):
     raise RuntimeError(f"verrou persistant sur {p}")
 
 
+def _pool_pg() -> bool:
+    try:
+        import pool_ecriture_pg
+        return pool_ecriture_pg.actif()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _pool_contact(email: str) -> dict | None:
+    if _pool_pg():   # lot 2 (07/10)
+        import pool_pg
+        r = pool_pg._q("SELECT prenom, nom, societe, website, tel FROM contacts "
+                       "WHERE email = %(e)s LIMIT 1", {"e": (email or "").strip().lower()})
+        r = r[0] if r else None
+        return None if not r else {"prenom": r[0] or "", "nom": r[1] or "",
+                                   "societe": r[2] or "", "website": r[3] or "",
+                                   "tel": r[4] or ""}
     c = _connect(POOL_DB, read_only=True)
     try:
         r = c.execute("SELECT prenom, nom, societe, website, tel FROM contacts WHERE email=? LIMIT 1",
@@ -80,12 +99,18 @@ def _record_attempt(email: str, found: bool, phone: str, source: str) -> None:
 
 
 def _write_tel(site: str, email: str, phone: str) -> None:
-    c = _connect(POOL_DB, read_only=False)
-    try:
-        c.execute("UPDATE contacts SET tel=?, updated_at=? WHERE email=? AND (tel IS NULL OR tel='')",
-                  [phone, _now(), email])
-    finally:
-        c.close()
+    if _pool_pg():   # lot 2 (07/10)
+        import pool_pg
+        pool_pg._ecrire("UPDATE contacts SET tel = %(t)s, updated_at = now() WHERE email = %(e)s "
+                        "AND (tel IS NULL OR tel = '')",
+                        {"t": phone, "e": (email or "").strip().lower()})
+    else:
+        c = _connect(POOL_DB, read_only=False)
+        try:
+            c.execute("UPDATE contacts SET tel=?, updated_at=? WHERE email=? AND (tel IS NULL OR tel='')",
+                      [phone, _now(), email])
+        finally:
+            c.close()
     crm = BASE_DIR / "data" / "crm" / f"{site}.duckdb"
     if crm.exists():
         c = _connect(crm, read_only=False)

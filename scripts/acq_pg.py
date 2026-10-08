@@ -136,6 +136,10 @@ ETAT_PG = f"""
         WHEN ct.sectors && ARRAY{SECTEURS_HORS_CIBLE}::text[] THEN 'exclu'
         WHEN EXISTS (SELECT 1 FROM contact_enrichment e
                       WHERE e.contact_id = ct.id AND e.excluded) THEN 'exclu'
+        -- Rejetée sans verdict Mailnjoy (validateur, tombstone) : reste « ko » (07/10).
+        WHEN ct.mailnjoy_decision IS NULL
+         AND EXISTS (SELECT 1 FROM scrappe_rejected r WHERE r.email = lower(ct.email::text))
+            THEN 'ko'
         WHEN ct.mailnjoy_decision IS NULL THEN 'a_verifier'
         WHEN ct.mailnjoy_checked_at < now() - interval '{CLEANED_WITHIN_DAYS} days' THEN 'a_verifier'
         ELSE 'ok'
@@ -360,11 +364,19 @@ class ConnexionPG:
         self._c.commit()
         return self
 
+    @staticmethod
+    def _texte(row):
+        # DuckDB rendait les identifiants en texte ; psycopg2 rend des UUID, que les
+        # appelants repasseraient ensuite en paramètre sans savoir les adapter.
+        import uuid as _u
+        return tuple(str(v) if isinstance(v, _u.UUID) else v for v in row) if row else row
+
     def fetchone(self):
-        return self._cur.fetchone() if self._cur and self._cur.description else None
+        return self._texte(self._cur.fetchone()) if self._cur and self._cur.description else None
 
     def fetchall(self):
-        return self._cur.fetchall() if self._cur and self._cur.description else []
+        return ([self._texte(r) for r in self._cur.fetchall()]
+                if self._cur and self._cur.description else [])
 
     def close(self):
         import pool_pg

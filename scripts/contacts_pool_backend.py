@@ -215,6 +215,28 @@ def _pool_pg() -> bool:
         return False
 
 
+class _LecturePG:
+    """Connexion de lecture sur le pool PostgreSQL, avec l'interface DuckDB (`execute`,
+    `fetchone`, `fetchall`, `close`). La table d'état par site s'y appelle `contact_sites`."""
+
+    def __init__(self):
+        import acq_pg
+        self._c = acq_pg.connexion()
+
+    def execute(self, sql, params=None):
+        self._c.execute(sql.replace("contact_site_history", "contact_sites")
+                           .replace("added_to_site_at", "added_at"), params)
+        return self._c
+
+    def close(self):
+        self._c.close()
+
+
+def connexion_lecture():
+    """Lecture du pool par du SQL direct : PostgreSQL en mode POOL_PG, DuckDB sinon."""
+    return _LecturePG() if _pool_pg() else _conn(read_only=True)
+
+
 def _trace_residuel(read_only: bool) -> None:
     """Après la bascule, toute ouverture de contacts.duckdb est un chemin oublié : on la
     journalise (appelant + mode) pour la porter, sans casser la fonction qui la fait."""

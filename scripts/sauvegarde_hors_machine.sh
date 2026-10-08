@@ -82,6 +82,19 @@ git -c user.name="Genesis Bot" -c user.email="bot@leclientroi.com" \
   || { git checkout -f -q "$DEPART"; git branch -D "$BRANCHE-tmp" -q 2>/dev/null; \
        echo "[OK] rien de neuf à sauvegarder"; rm -f "$DRAPEAU"; exit 0; }
 
+# L'instantané qu'on vient de créer est aussi l'état EXACT du dossier de travail. Le retour
+# sur la branche de travail se fait avec `checkout -f`, qui remet les fichiers suivis à
+# leur dernier commit : toute modification non commitée était donc EFFACÉE chaque nuit.
+# Le 2026-10-07, la moitié de la migration PostgreSQL (14 fichiers, faits après le commit
+# automatique de 21 h) a disparu ainsi à 22 h. On garde l'identifiant de l'instantané pour
+# remettre le dossier de travail dans l'état où on l'a trouvé, sans rien commiter.
+INSTANTANE="$(git rev-parse HEAD)"
+
+restaurer_travail() {
+  [ -n "${INSTANTANE:-}" ] || return 0
+  git checkout -q "$INSTANTANE" -- . 2>/dev/null && git reset -q 2>/dev/null
+}
+
 # `--force` assumé : cette branche est un MIROIR de l'état du jour, pas un historique.
 # Garder tous les instantanés ferait grossir le dépôt sans rien apporter — l'historique
 # vit sur la branche de travail, celui-ci n'est qu'un filet.
@@ -90,11 +103,13 @@ if git push -q --force origin "$BRANCHE-tmp:$BRANCHE" 2>&1 | tail -5; then
   rm -f "$DRAPEAU"
 else
   git checkout -f -q "$DEPART" 2>/dev/null
+  restaurer_travail
   git branch -D "$BRANCHE-tmp" -q 2>/dev/null
   echouer "git push refusé — jeton expiré, secret détecté, ou réseau."
 fi
 
 git checkout -f -q "$DEPART" || echouer "retour sur $DEPART impossible — le dépôt resterait sur $BRANCHE-tmp"
+restaurer_travail
 git branch -D "$BRANCHE-tmp" -q 2>/dev/null
 restaurer_non_suivis
 

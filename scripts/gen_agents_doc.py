@@ -70,7 +70,7 @@ def last_run(name):
 def actions_count():
     try:
         import duckdb
-        c = duckdb.connect(str(BASE_DIR / "data" / "god_mode.duckdb"), read_only=True)
+        c = __import__("duck_pg").connecter(str(BASE_DIR / "data" / "god_mode.duckdb"), read_only=True)
         rows = c.execute("SELECT agent, COUNT(*) FROM agent_actions GROUP BY agent").fetchall()
         c.close()
         return {a: n for a, n in rows}

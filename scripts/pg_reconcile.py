@@ -48,6 +48,13 @@ def reconcilier(dry_run: bool = False) -> dict:
     parce qu'il est devenu mauvais. Un mauvais contact reste, marqué, ce qui vaut infiniment
     mieux : on se souvient de l'avoir écarté au lieu de le re-scraper trois semaines plus tard.
     """
+    # Lot 2 (07/10) : PostgreSQL est la seule base du pool — plus rien à réconcilier.
+    try:
+        import pool_ecriture_pg as _pep
+        if _pep.actif():
+            return {"ignore": "POOL_PG=1 : PostgreSQL est la référence, DuckDB n'est plus écrit"}
+    except Exception:  # noqa: BLE001
+        pass
     import psycopg2
     import psycopg2.extras
     import pg_gate

@@ -163,7 +163,7 @@ def _conn(read_only: bool = False, attempts: int = 12, delay: float = 5.0):
     last = None
     for i in range(attempts):
         try:
-            return duckdb.connect(str(GOD_DB), read_only=read_only)
+            return __import__("duck_pg").connecter(str(GOD_DB), read_only=read_only)
         except Exception as e:  # IOException: Could not set lock on file
             last = e
             if i < attempts - 1:

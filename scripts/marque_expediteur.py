@@ -93,7 +93,7 @@ def main() -> int:
     # DuckDB : le repli. Il ne porte que les boîtes ad hoc, c'est normal.
     n_duck = 0
     try:
-        c = duckdb.connect(str(RACINE / "data" / "god_mode.duckdb"))
+        c = __import__("duck_pg").connecter(str(RACINE / "data" / "god_mode.duckdb"))
         try:
             for email, nom in c.execute(
                     "SELECT email, sender_name FROM mailboxes ORDER BY email").fetchall():

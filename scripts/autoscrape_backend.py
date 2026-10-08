@@ -244,7 +244,7 @@ def collectes_aujourdhui(site: str | None = None) -> int:
         import sys as _sys
         _sys.path.insert(0, str(BASE_DIR / "scripts"))
         import contacts_pool_backend as _pool
-        c = _pool._conn(read_only=True)
+        c = _pool.connexion_lecture()   # PostgreSQL en mode POOL_PG (lot 2)
         try:
             if site:
                 r = c.execute(
@@ -1167,6 +1167,8 @@ def main() -> int:
                     help="scrape toutes les régions métropole en séquence")
     ap.add_argument("--daily-retry", action="store_true",
                     help="reprend la région stoppée si Serper repasse (cron)")
+    ap.add_argument("--apres-region", default=None,
+                    help="avec --all-regions : ne commence qu'après ce code région (déjà fait)")
     ap.add_argument("--reprise-toutes-regions", action="store_true",
                     help="reprend la région interrompue puis enchaîne les suivantes")
     ap.add_argument("--resume", action="store_true",
@@ -1259,7 +1261,8 @@ def main() -> int:
     try:
         if args.all_regions:
             run_all_regions(args.site, sectors, target_contacts=args.target_contacts,
-                            progress_cb=progress_cb, should_stop=should_stop)
+                            progress_cb=progress_cb, should_stop=should_stop,
+                            apres_region=args.apres_region)
         else:
             run_autoscrape(args.site, sectors, region=args.region, dept=args.dept,
                            target_contacts=args.target_contacts,

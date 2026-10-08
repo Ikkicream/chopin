@@ -73,7 +73,17 @@ def _pool_conn():
     """
     sys.path.insert(0, str(BASE_DIR / "scripts"))
     import contacts_pool_backend as _pool
-    return _pool._conn(read_only=True)
+    return _pool.connexion_lecture()   # PostgreSQL en mode POOL_PG (lot 2)
+
+
+def _pool_pg_api() -> bool:
+    """Lot 2 (07/10) : le pool vit dans PostgreSQL."""
+    sys.path.insert(0, str(BASE_DIR / "scripts"))
+    try:
+        import pool_ecriture_pg
+        return pool_ecriture_pg.actif()
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _duck(chemin):
@@ -2592,7 +2602,7 @@ async def api_onboard_full(request: Request):
         try:
             import duckdb as _dd
             from datetime import date as _date
-            _c = _dd.connect(str(BASE_DIR / "data" / "god_mode.duckdb"))
+            _c = __import__("duck_pg").connecter(str(BASE_DIR / "data" / "god_mode.duckdb"))
             try:
                 _c.execute("""
                     INSERT OR REPLACE INTO email_senders
@@ -2610,7 +2620,7 @@ async def api_onboard_full(request: Request):
     try:
         import duckdb as _dd
         import json as _json
-        _c = _dd.connect(str(BASE_DIR / "data" / "god_mode.duckdb"))
+        _c = __import__("duck_pg").connecter(str(BASE_DIR / "data" / "god_mode.duckdb"))
         try:
             # Settings (upsert)
             _c.execute("""
@@ -2653,7 +2663,7 @@ async def api_onboard_full(request: Request):
     if context_v2['account_id']:
         try:
             import duckdb as _dd
-            _c = _dd.connect(str(BASE_DIR / "data" / "god_mode.duckdb"))
+            _c = __import__("duck_pg").connecter(str(BASE_DIR / "data" / "god_mode.duckdb"))
             try:
                 _c.execute("""
                     INSERT OR REPLACE INTO accounts (id, label, plan)
@@ -3706,7 +3716,7 @@ async def api_emelia_webhook(request: Request):
                         camp_id = _emelia_camp_id_cache.get(camp_name, "")
                 except Exception:
                     pass
-        _c = _dd.connect(str(BASE_DIR / "data" / "god_mode.duckdb"))
+        _c = __import__("duck_pg").connecter(str(BASE_DIR / "data" / "god_mode.duckdb"))
         try:
             emelia_date_str = data.get("date", "")
             emelia_date = None
@@ -4061,7 +4071,7 @@ async def api_sweego_webhook(request: Request):
     try:
         import duckdb as _dd, uuid as _uuid, json as _json
         from datetime import datetime as _dt, timezone as _tz
-        _c = _dd.connect(str(BASE_DIR / "data" / "god_mode.duckdb"))
+        _c = __import__("duck_pg").connecter(str(BASE_DIR / "data" / "god_mode.duckdb"))
         try:
             _c.execute("""CREATE TABLE IF NOT EXISTS sweego_events (
                 id VARCHAR, event_type VARCHAR, email VARCHAR, campaign_id VARCHAR,
@@ -4653,7 +4663,8 @@ def get_basile_usage():
             c = _pool_conn()
             r = c.execute(
                 "SELECT COUNT(*) FROM contacts WHERE primary_source = 'basile' "
-                "AND strftime(created_at, '%Y-%m') = ?", [month]).fetchone()
+                + ("AND to_char(created_at, 'YYYY-MM') = ?" if _pool_pg_api()
+                   else "AND strftime(created_at, '%Y-%m') = ?"), [month]).fetchone()
             used = int(r[0] or 0)
             c.close()
         except Exception:
@@ -5842,12 +5853,41 @@ def api_pool_filter_values(site: str):
     return _lecture_pool("filter_values_for_site")(site)
 
 
+def _pool_contact_detail_pg(contact_id: str) -> dict:
+    """Fiche + historique tous sites, depuis PostgreSQL (lot 2) — même forme que DuckDB."""
+    import pool_pg
+    import pool_ecriture_pg as _pep
+    r = pool_pg._q(f"SELECT {', '.join(_pep._cols_contact())} FROM contacts "
+                   "WHERE id::text = %(c)s", {"c": contact_id})
+    if not r:
+        return {"error": "not_found"}
+    contact = _pep._contact_dict(r[0])
+    for k, v in list(contact.items()):
+        if isinstance(v, datetime):
+            contact[k] = str(v)
+    cols = _pep._cols_site()
+    sites_history = []
+    for hr in pool_pg._q(f"SELECT {', '.join(cols)} FROM contact_sites "
+                         "WHERE contact_id::text = %(c)s ORDER BY added_at DESC", {"c": contact_id}):
+        d = dict(zip(cols, hr))
+        d["id"], d["contact_id"] = str(d["id"]), str(d["contact_id"])
+        d["added_to_site_at"] = d.get("added_at")
+        for k, v in list(d.items()):
+            if isinstance(v, datetime):
+                d[k] = str(v)
+        sites_history.append(d)
+    contact["sites_history"] = sites_history
+    return contact
+
+
 @app.get("/api/sites/{site}/pool/contacts/{contact_id}")
 def api_pool_contact_detail(site: str, contact_id: str):
     """Detail d'un contact + historique cross-site."""
     sys.path.insert(0, str(BASE_DIR / "scripts"))
     from contacts_pool_backend import find_by_email_global, get_history_for_site, _conn
     import duckdb as _dd
+    if _pool_pg_api():
+        return _pool_contact_detail_pg(contact_id)
     c = _pool_conn()
     try:
         cols = [r[1] for r in c.execute("PRAGMA table_info(contacts)").fetchall()]
@@ -6937,6 +6977,11 @@ def _save_contact_logo(contact_id: str, raw: bytes) -> str:
     out = CONTACT_LOGOS_DIR / f"{contact_id}.png"
     img.save(out, format="PNG", optimize=True)
     url = f"/assets/logos/contacts/{contact_id}.png"
+    if _pool_pg_api():
+        import pool_pg
+        pool_pg._ecrire("UPDATE contacts SET logo_url = %(u)s, updated_at = now() "
+                        "WHERE id::text = %(c)s", {"u": url, "c": contact_id})
+        return url
     import duckdb as _dd
     c = _dd.connect(str(BASE_DIR / "data" / "contacts.duckdb"))
     try:
@@ -9403,6 +9448,17 @@ async def api_pool_contact_create(site: str, request: Request):
 async def api_pool_contact_update(site: str, contact_id: str, request: Request):
     """Update champs d'un contact dans le pool master (pas le history)."""
     body = await request.json()
+    if _pool_pg_api():
+        import pool_pg
+        ALLOWED = {"prenom", "nom", "societe", "tel", "website", "city", "dept_code",
+                   "region_code", "postal_code", "logo_url", "client_since"}
+        champs = {k: v for k, v in body.items() if k in ALLOWED}
+        if not champs:
+            return {"ok": False, "error": "no updatable fields"}
+        sets = ", ".join(f"{k} = %({k})s" for k in champs)
+        pool_pg._ecrire(f"UPDATE contacts SET {sets}, updated_at = now() WHERE id::text = %(_id)s",
+                        {**champs, "_id": contact_id})
+        return {"ok": True}
     import duckdb as _dd
     c = _dd.connect(str(BASE_DIR / "data" / "contacts.duckdb"))
     try:
@@ -9452,6 +9508,16 @@ async def api_pool_contact_delete(site: str, contact_id: str, hard: bool = False
         print(f"[api] contrôle « contact de test » indisponible ({type(e).__name__}: {e})",
               flush=True)
 
+    if _pool_pg_api():
+        import pool_pg
+        if hard:
+            # Le journal d'envois survit (email_events.contact_id passe à NULL) : la fenêtre
+            # de 120 jours, portée par l'adresse, n'est pas rouverte par une suppression.
+            pool_pg._ecrire("DELETE FROM contacts WHERE id::text = %(c)s", {"c": contact_id})
+        else:
+            pool_pg._ecrire("DELETE FROM contact_sites WHERE contact_id::text = %(c)s "
+                            "AND site_code = %(s)s", {"c": contact_id, "s": site})
+        return {"ok": True, "hard": hard}
     import duckdb as _dd
     c = _dd.connect(str(BASE_DIR / "data" / "contacts.duckdb"))
     try:
@@ -9640,7 +9706,7 @@ async def api_onboarding_confirm(site: str, request: Request):
     if not received:
         return {"ok": False, "error": "received must be true to activate"}
     import duckdb as _dd
-    c = _dd.connect(str(BASE_DIR / "data" / "god_mode.duckdb"))
+    c = __import__("duck_pg").connecter(str(BASE_DIR / "data" / "god_mode.duckdb"))
     try:
         c.execute("""
             INSERT OR REPLACE INTO god_mode_state
@@ -9704,7 +9770,7 @@ async def api_scrape_cron_set(site: str, request: Request):
     minute = int(body.get("minute", 30))
     enabled = bool(body.get("enabled", True))
     import duckdb as _dd, json as _json
-    c = _dd.connect(str(BASE_DIR / "data" / "god_mode.duckdb"))
+    c = __import__("duck_pg").connecter(str(BASE_DIR / "data" / "god_mode.duckdb"))
     try:
         existing = c.execute("SELECT site_code FROM god_mode_settings WHERE site_code = ?", [site]).fetchone()
         if existing:

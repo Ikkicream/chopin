@@ -117,7 +117,7 @@ def run_site(site: str, forced_dept: str | None = None,
             print(f"    mailnjoy: valid={mn.get('valid',0)} risky={mn.get('risky',0)} invalid={mn.get('invalid',0)} errored={mn.get('errored',0)} credit_left={mn.get('credit_left')}")
 
         # Récupère les prospects fraîchement insérés (created_at > 5 min)
-        c = duckdb.connect(str(GOD_DB))
+        c = __import__("duck_pg").connecter(str(GOD_DB))
         try:
             rows = c.execute("""
                 SELECT id, company_name, sector, city, email, phone, website, raw_data
@@ -158,7 +158,7 @@ def run_site(site: str, forced_dept: str | None = None,
             verdict = qualify_prospect(prospect_dict, site=site)
 
             # Update DB avec verdict + geo
-            c = duckdb.connect(str(GOD_DB))
+            c = __import__("duck_pg").connecter(str(GOD_DB))
             try:
                 c.execute("""
                     UPDATE scrappe SET qualifier_buyer=?, qualifier_reason=?,

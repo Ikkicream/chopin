@@ -1163,7 +1163,7 @@ def reconcile_from_sent_log(cid: str, apply: bool = False) -> dict:
 
     import contacts_pool_backend as pool
     from contacts_pool_backend import mark_pushed_to_emelia
-    pc = pool._conn(read_only=True)   # lecture seule : contacts.duckdb n'admet qu'un writer
+    pc = pool.connexion_lecture()   # PostgreSQL en mode POOL_PG (lot 2), DuckDB sinon
     try:
         rows = pc.execute(
             f"SELECT id, email FROM contacts WHERE email IN ({','.join(['?'] * len(emails))})",

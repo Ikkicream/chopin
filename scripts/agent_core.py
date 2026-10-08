@@ -34,7 +34,7 @@ def _conn(retries: int = 6, base_delay: float = 0.5):
     last = None
     for attempt in range(retries):
         try:
-            return duckdb.connect(str(GOD_DB))
+            return __import__("duck_pg").connecter(str(GOD_DB))
         except duckdb.IOException as e:  # noqa: PERF203
             last = e
             if "Conflicting lock" not in str(e) or attempt == retries - 1:

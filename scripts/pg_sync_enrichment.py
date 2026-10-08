@@ -31,6 +31,14 @@ def _dsn() -> str:
 
 
 def synchroniser() -> dict:
+    # Lot 2 (07/10) : data.gouv écrit directement dans PostgreSQL — plus rien à recopier.
+    try:
+        sys.path.insert(0, str(BASE_DIR / "scripts"))
+        import pool_ecriture_pg as _pep
+        if _pep.actif():
+            return {"ignore": "POOL_PG=1 : l'enrichissement est écrit dans PostgreSQL"}
+    except Exception:  # noqa: BLE001
+        pass
     import psycopg2
     import psycopg2.extras
     sys.path.insert(0, str(BASE_DIR / "scripts"))

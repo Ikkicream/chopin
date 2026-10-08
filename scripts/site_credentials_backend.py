@@ -67,7 +67,7 @@ def set_credential(site_code: str, key_name: str, plain_value: str) -> bool:
     if not plain_value:
         return False
     encrypted = encrypt_value(plain_value)
-    c = duckdb.connect(str(DB_PATH))
+    c = __import__("duck_pg").connecter(str(DB_PATH))
     try:
         c.execute("""
             INSERT OR REPLACE INTO site_credentials
@@ -81,7 +81,7 @@ def set_credential(site_code: str, key_name: str, plain_value: str) -> bool:
 
 def get_credential(site_code: str, key_name: str) -> Optional[str]:
     """SELECT + decrypt. Retourne le plaintext ou None."""
-    c = duckdb.connect(str(DB_PATH), read_only=True)
+    c = __import__("duck_pg").connecter(str(DB_PATH), read_only=True)
     try:
         row = c.execute(
             "SELECT encrypted_value FROM site_credentials WHERE site_code = ? AND key_name = ?",
@@ -105,7 +105,7 @@ def get_credential(site_code: str, key_name: str) -> Optional[str]:
 
 def list_credentials(site_code: str) -> dict:
     """Retourne les noms de clés (sans les valeurs) pour un site."""
-    c = duckdb.connect(str(DB_PATH), read_only=True)
+    c = __import__("duck_pg").connecter(str(DB_PATH), read_only=True)
     try:
         rows = c.execute(
             "SELECT key_name, updated_at FROM site_credentials WHERE site_code = ?",
@@ -117,7 +117,7 @@ def list_credentials(site_code: str) -> dict:
 
 
 def delete_credential(site_code: str, key_name: str) -> bool:
-    c = duckdb.connect(str(DB_PATH))
+    c = __import__("duck_pg").connecter(str(DB_PATH))
     try:
         c.execute(
             "DELETE FROM site_credentials WHERE site_code = ? AND key_name = ?",
@@ -130,7 +130,7 @@ def delete_credential(site_code: str, key_name: str) -> bool:
 
 def migrate_plaintext_to_encrypted() -> dict:
     """One-shot : re-chiffre toutes les valeurs en clair de site_credentials."""
-    c = duckdb.connect(str(DB_PATH), read_only=True)
+    c = __import__("duck_pg").connecter(str(DB_PATH), read_only=True)
     try:
         rows = c.execute(
             "SELECT site_code, key_name, encrypted_value FROM site_credentials"

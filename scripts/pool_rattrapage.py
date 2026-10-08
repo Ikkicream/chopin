@@ -185,6 +185,14 @@ def analyser(depuis: str | None = None) -> dict:
 
 
 def rattraper(depuis: str | None = None, dry_run: bool = False, limite: int = 0) -> dict:
+    # Lot 2 (07/10) : le scraper écrit la fiche directement dans PostgreSQL (lot 1) — il
+    # n'y a plus de copie DuckDB à rattraper.
+    try:
+        import pool_ecriture_pg as _pep
+        if _pep.actif():
+            return {"ignore": "POOL_PG=1 : plus de pool DuckDB à rattraper"}
+    except Exception:  # noqa: BLE001
+        pass
     import contacts_pool_backend as pool
 
     bilan = analyser(depuis)

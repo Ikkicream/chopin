@@ -85,7 +85,7 @@ def _conn(retries: int = 8, delay: float = 0.4):
     """Ouvre une connexion write en retrying sur lock conflict (API concurrente)."""
     for attempt in range(retries):
         try:
-            return _brider(duckdb.connect(str(GOD_DB)))
+            return _brider(__import__("duck_pg").connecter(str(GOD_DB)))
         except Exception as e:
             if "Conflicting lock" in str(e) and attempt < retries - 1:
                 time.sleep(delay)

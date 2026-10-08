@@ -50,7 +50,7 @@ def _env(key: str) -> str:
 
 # ── Mémoire (DuckDB) ────────────────────────────────────────────────────────────
 def _conn():
-    return duckdb.connect(str(GOD_DB))
+    return __import__("duck_pg").connecter(str(GOD_DB))
 
 
 def ensure_schema() -> None:

@@ -79,7 +79,7 @@ def _conn(read_only: bool = False):
     last = None
     for attempt in range(WRITE_RETRY):
         try:
-            return duckdb.connect(str(GOD_DB), read_only=read_only)
+            return __import__("duck_pg").connecter(str(GOD_DB), read_only=read_only)
         except Exception as e:  # lock / config conflict
             last = e
             time.sleep(1.0 + attempt * 0.5)

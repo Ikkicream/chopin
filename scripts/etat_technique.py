@@ -120,7 +120,10 @@ def _flux(debut: str, fin: str) -> dict:
          "mailnjoy_rejetes": 0, "datagouv_enrichis": 0, "emails_envoyes": 0,
          "contacts_crees": 0, "en_attente_mailnjoy": 0}
     try:
-        c = _duck(POOL_DB)
+        import acq_pg as _acq
+        import pool_ecriture_pg as _pep
+        _pg_pool = _pep.actif()   # lot 2 (07/10) : le pool est dans PostgreSQL
+        c = _acq.connexion() if _pg_pool else _duck(POOL_DB)
         try:
             f["contacts_crees"] = int(c.execute(
                 "SELECT count(*) FROM contacts WHERE created_at >= ? AND created_at < ?",
@@ -131,6 +134,8 @@ def _flux(debut: str, fin: str) -> dict:
                     "AND created_at >= ? AND created_at < ?",
                     [source, debut, fin]).fetchone()[0])
             f["mailnjoy_verifies"] = int(c.execute(
+                "SELECT count(*) FROM contacts WHERE mailnjoy_checked_at >= ? "
+                "AND mailnjoy_checked_at < ?", [debut, fin]).fetchone()[0]) if _pg_pool else int(c.execute(
                 "SELECT count(*) FROM contacts WHERE mailnjoy_check IS NOT NULL "
                 "AND json_extract_string(mailnjoy_check, '$.checked_at') >= ? "
                 "AND json_extract_string(mailnjoy_check, '$.checked_at') < ?",

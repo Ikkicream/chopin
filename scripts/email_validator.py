@@ -339,7 +339,8 @@ def prochaine_adresse_de_remplacement() -> str:
     base = _P(__file__).resolve().parent.parent / "data" / "contacts.duckdb"
     n = 0
     try:
-        c = ouvrir(base)
+        import contacts_pool_backend as _pool
+        c = _pool.connexion_lecture() if _pool._pool_pg() else ouvrir(base)   # lot 2
         try:
             rows = c.execute(
                 "SELECT email FROM contacts WHERE lower(email) LIKE ?",

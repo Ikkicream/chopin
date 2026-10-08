@@ -400,7 +400,7 @@ def _emails_avec_rdv(site: str) -> set[str] | None:
     quelqu'un qui a déjà son RDV."""
     try:
         import duckdb
-        c = duckdb.connect(str(BASE_DIR / "data" / "god_mode.duckdb"), read_only=True)
+        c = __import__("duck_pg").connecter(str(BASE_DIR / "data" / "god_mode.duckdb"), read_only=True)
         try:
             return {(r[0] or "").strip().lower() for r in c.execute(
                 "SELECT email FROM bookings WHERE site_code = ? AND email IS NOT NULL", [site]).fetchall()}
