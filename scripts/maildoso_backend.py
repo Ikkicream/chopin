@@ -195,6 +195,29 @@ def _pick_mailbox(site: str, today: _date) -> dict | None:
             "username": r[4], "password_ref": r[5]}
 
 
+def _attente_cadence(site: str, usage: str | None = None) -> int:
+    """Secondes avant qu'une boîte AYANT DE LA PLACE sorte de sa pause de cadence.
+
+    0 si une boîte libre est déjà disponible (le report a une autre cause : affinité vers
+    une boîte pleine) ou si aucune n'a de place (le lot doit s'arrêter, pas attendre).
+    """
+    try:
+        import expediteur
+        libres = [b for b in expediteur.boites(site)
+                  if b["active"] and b["reste"] > 0 and (usage is None or b.get("usage") == usage)]
+        if not libres:
+            return 0
+        restes = []
+        for b in libres:
+            ecoule = _secondes_depuis_dernier_envoi(b["email"])
+            if ecoule is None or ecoule >= ECART_MIN_BOITE:
+                return 0                      # une boîte est prête : le report vient d'ailleurs
+            restes.append(ECART_MIN_BOITE - ecoule)
+        return int(min(restes)) + 2
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def _toutes_pleines(site: str) -> bool:
     """Plus aucune boîte n'a de place aujourd'hui ? Alors seulement le lot s'arrête."""
     try:
@@ -851,15 +874,26 @@ def send_batch(campaign_id: str, subject: str, html_str: str, recipients: list[d
         # adresse à vingt secondes d'intervalle, puis attendre — exactement la rafale
         # qu'il devait interdire. C'est `send_email` qui applique la règle maintenant,
         # parce que c'est lui qui sait quelle boîte va servir.
-        try:
-            res = send_email(it["email"], subject, text=text, html=html_str, site=site,
-                             suivi_ouverture=suivi_ouverture, usage=usage,
-                             campaign_id=campaign_id, contact=it,
-                             to_name=f"{it.get('prenom', '')} {it.get('nom', '')}".strip() or None)
-        except Exception as e:  # noqa: BLE001
-            print(f"[maildoso] {it['email']} : envoi interrompu "
-                  f"({type(e).__name__}: {str(e)[:140]}) — on passe au suivant", flush=True)
-            res = {"ok": False, "error": f"{type(e).__name__}: {e}"[:200]}
+        for _essai in range(2):
+            try:
+                res = send_email(it["email"], subject, text=text, html=html_str, site=site,
+                                 suivi_ouverture=suivi_ouverture, usage=usage,
+                                 campaign_id=campaign_id, contact=it,
+                                 to_name=f"{it.get('prenom', '')} {it.get('nom', '')}".strip() or None)
+            except Exception as e:  # noqa: BLE001
+                print(f"[maildoso] {it['email']} : envoi interrompu "
+                      f"({type(e).__name__}: {str(e)[:140]}) — on passe au suivant", flush=True)
+                res = {"ok": False, "error": f"{type(e).__name__}: {e}"[:200]}
+            # Reporté parce que TOUTES les boîtes qui ont encore de la place sont dans leur
+            # pause de cadence (08/10) : on attend la première qui se libère et on réessaie
+            # CE contact. Sans ça, un lot qui démarrait juste après un autre sautait tous
+            # ses contacts en une seconde (49 garagistes le 08/10) et cédait sa place.
+            if res.get("reporte") and _essai == 0:
+                attente = _attente_cadence(site, usage)
+                if attente:
+                    time.sleep(attente)
+                    continue
+            break
         if res.get("ok"):
             sent += 1
             sent_emails.append(it["email"])
