@@ -183,7 +183,7 @@ def lire_jeton(t: str) -> tuple[str, int, str, str] | None:
 
 
 def url(campaign_id: str, recipient_id: int, destination: str, email: str = "") -> str:
-    return f"{desinscription.BASE_PUBLIQUE}{CHEMIN}?t={jeton(campaign_id, recipient_id, destination, email)}"
+    return f"{desinscription.BASE_PUBLIQUE}{CHEMIN}?t={jeton(campaign_id, recipient_id, destination, email)}{desinscription.param_espace()}"
 
 
 def _a_envelopper(href: str, balise: str) -> bool:
@@ -287,7 +287,7 @@ def rendre_page(config: dict, *, t: str = "", email: str = "", destination: str 
 <h1>{e(config.get("question"))}</h1>
 <p class="sous">{e(config.get("message"))}</p>
 {f'<div class="erreur" role="alert">{e(erreur)}</div>' if erreur else ''}
-<form method="post" action="{desinscription.BASE_PUBLIQUE}{CHEMIN}">
+<form method="post" action="{desinscription.BASE_PUBLIQUE}{CHEMIN}{desinscription.param_espace('?')}">
 <input type="hidden" name="t" value="{e(t)}">
 {champ_email}
 <div class="groupe"><label class="champ" for="tel">Votre numéro</label>
@@ -341,7 +341,7 @@ def rendre_merci(config: dict, destination: str, secondes: int = 3) -> str:
 
 
 def url_formulaire(formulaire_id: str) -> str:
-    return f"{desinscription.BASE_PUBLIQUE}{CHEMIN_FORMULAIRE}/{formulaire_id}"
+    return f"{desinscription.BASE_PUBLIQUE}{CHEMIN_FORMULAIRE}/{formulaire_id}{desinscription.param_espace('?')}"
 
 
 # ── Notification au responsable du call center ──────────────────────────────

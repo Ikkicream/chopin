@@ -600,3 +600,31 @@ ALTER TABLE capacite_files ADD COLUMN IF NOT EXISTS dernier_reduit TIMESTAMPTZ;
 
 -- Revue du 30/09/2026 : la liste des campagnes (entonnoir) relisait toute la table par campagne.
 CREATE INDEX IF NOT EXISTS recipients_campagne_version_idx ON recipients (campaign_id, target_version_id);
+
+
+-- ── SaaS (13/10/2026) : fournisseur et adresse d'envoi par destinataire ──────────
+-- Rempli pour les espaces clients (Resend/SES) ; sert au plafond de warm-up par adresse.
+ALTER TABLE recipients ADD COLUMN IF NOT EXISTS provider TEXT;
+ALTER TABLE recipients ADD COLUMN IF NOT EXISTS provider_message_id TEXT;
+ALTER TABLE recipients ADD COLUMN IF NOT EXISTS from_email TEXT;
+CREATE INDEX IF NOT EXISTS recipients_from_jour_idx ON recipients (from_email, submitted_at)
+    WHERE from_email IS NOT NULL;
+
+
+-- Public « mixte » (13/10/2026) : auto-entrepreneurs, TPE… une même cible mêle adresses
+-- personnelles et professionnelles ; aucune adresse n'est écartée à l'import.
+ALTER TABLE campaigns DROP CONSTRAINT IF EXISTS campaigns_audience_check;
+ALTER TABLE campaigns ADD CONSTRAINT campaigns_audience_check CHECK (audience IN ('b2c', 'b2b', 'mixte'));
+
+
+-- ── Fenêtre et étalement d'envoi par campagne (13/10/2026) ───────────────────
+-- NULL = valeur par défaut de l'espace (client : lun-ven 9h-18h ; interne : tous les jours 8h-22h).
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS envoi_heure_debut SMALLINT CHECK (envoi_heure_debut BETWEEN 0 AND 23);
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS envoi_heure_fin   SMALLINT CHECK (envoi_heure_fin BETWEEN 1 AND 24);
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS envoi_jours       SMALLINT[];
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS envoi_etale       BOOLEAN;
+
+
+-- Ligne d'en-tête visible « pré-en-tête | Voir la version en ligne » (13/10/2026) : désactivable
+-- par campagne (Camille : « tu me la remets à chaque fois, je n'en veux pas »).
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS entete_version_en_ligne BOOLEAN NOT NULL DEFAULT true;

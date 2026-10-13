@@ -172,10 +172,18 @@ def reputation_envoi(domaines: list[str]) -> dict:
     if not r.get("configure"):
         return {"verifie": False, "ok": None, "raison": "HetrixTools non configuré", "elements": []}
     moniteurs = {m["cible"]: m for m in r.get("blacklist") or []}
-    ips = [m["cible"] for m in r.get("blacklist") or []
-           if "envoi" in (m.get("nom") or "").lower() and m.get("type") == "ipv4"] or list(IPS_ENVOI_DEFAUT)
+    # Espace client (Resend/SES) : ses domaines seulement. Les IP d'envoi sont celles du
+    # fournisseur, partagées et non surveillables ici — l'IP Sweego ne le concerne pas.
+    from . import fournisseurs
+    if fournisseurs.nom() == "sweego":
+        ips = [m["cible"] for m in r.get("blacklist") or []
+               if "envoi" in (m.get("nom") or "").lower() and m.get("type") == "ipv4" and _tag(m) is None] or list(IPS_ENVOI_DEFAUT)
+        cibles = [(ip, "IP d'envoi Sweego") for ip in ips] + [(d, "Domaine d'envoi") for d in domaines]
+    else:
+        cibles = [(d, "Domaine d'envoi") for d in domaines] + \
+                 [(o, "Domaine organisationnel") for o in sorted({".".join(d.split(".")[-2:]) for d in domaines} - set(domaines))]
     elements = []
-    for cible, role in [(ip, "IP d'envoi Sweego") for ip in ips] + [(d, "Domaine d'envoi") for d in domaines]:
+    for cible, role in cibles:
         m = moniteurs.get(cible)
         etat = etat_moniteur(m)
         elements.append({"cible": cible, "role": role, "etat": etat, "listes": (m or {}).get("listes") or [],
@@ -283,3 +291,101 @@ def ajouter_blacklist(cible: str, libelle: str = "") -> dict:
 
 def supprimer_blacklist(cible: str) -> dict:
     return _v2("blacklist/delete", data={"target": cible})
+
+
+# ── Multi-clients (SaaS, 13/10/2026) ─────────────────────────────────────────
+# Convention de nommage, seule façon de rattacher un moniteur à un espace (HetrixTools n'a
+# pas d'étiquette exploitable en lecture, et n'accepte que [A-Za-z0-9 .-] dans les noms) :
+#   « Client <slug> - … »       → moniteur d'un client (ses domaines, sa page de désinscription) ;
+#   « Fournisseur <nom> - … »   → infrastructure partagée par les clients d'un fournisseur (webhook) ;
+#   autre                       → infrastructure interne (Sweego, domaines LeClientRoi).
+def _tag(m: dict) -> str | None:
+    nom = (m.get("nom") or "").strip()
+    for prefixe in ("Client ", "Fournisseur "):
+        if nom.startswith(prefixe) and " - " in nom:
+            return nom[len(prefixe):nom.index(" - ")].strip().lower()
+    return None
+
+
+def nom_client(slug: str, quoi: str) -> str:
+    return f"Client {slug} - {quoi}"
+
+
+# Services de la PLATEFORME, communs à tous les espaces (même serveur, même worker) : un
+# client les voit aussi — c'est sa disponibilité autant que la nôtre. Les éléments propres à
+# Sweego (webhook Sweego, IP Sweego) et la désinscription interne restent hors des espaces clients.
+PLATEFORME_PARTAGEE = ("Mass Email - API et base", "Mass Email - Interface", "Mass Email - Worker",
+                       "Mass Email - Preferences", "Mass Email - Version en ligne")
+
+
+def resume_espace(slug: str | None, fournisseur: str = "sweego") -> dict:
+    """Le résumé filtré pour UN espace : un client ne voit jamais l'infrastructure interne,
+    l'espace interne ne voit pas les moniteurs des clients."""
+    r = resume()
+    if not r.get("configure"):
+        return r
+    if slug:
+        garder = lambda m: _tag(m) in (slug, fournisseur) or (m.get("nom") or "") in PLATEFORME_PARTAGEE  # noqa: E731
+    else:
+        garder = lambda m: _tag(m) is None  # noqa: E731
+    return {**r, "uptime": [m for m in r["uptime"] if garder(m)],
+            "blacklist": [m for m in r["blacklist"] if garder(m)], "espace": slug or "interne"}
+
+
+# API du fournisseur, joignable sans clé (200 sur la racine) : si elle tombe, plus aucun envoi.
+API_FOURNISSEURS = {"resend": "https://api.resend.com/"}
+
+
+def assurer_surveillance_client(slug: str, domaines: list[str], url_desinscription: str,
+                                fournisseur: str = "resend", url_webhook: str = "") -> dict:
+    """Crée ce qui manque pour un client (idempotent : rien n'est créé deux fois).
+    Listes noires : chaque domaine d'envoi + son domaine organisationnel. Disponibilité : sa
+    page de désinscription (lien signé de son espace) ; webhook du fournisseur, une fois pour tous."""
+    r = resume()
+    if not r.get("configure"):
+        return {"ok": False, "raison": "HetrixTools non configuré"}
+    cibles_bl = {m["cible"] for m in r["blacklist"]}
+    noms_up = {m["nom"] for m in r["uptime"]}
+    faits, deja = [], []
+    a_surveiller = []
+    for d in domaines:
+        a_surveiller.append((d, nom_client(slug, "Domaine envoi")))
+        org = ".".join(d.split(".")[-2:])
+        if org != d:
+            a_surveiller.append((org, nom_client(slug, "Domaine organisationnel")))
+    for cible, libelle in a_surveiller:
+        if cible in cibles_bl:
+            deja.append(cible); continue
+        ajouter_blacklist(cible, libelle); cibles_bl.add(cible); faits.append(f"liste noire {cible}")
+    nom = nom_client(slug, "Desinscription")
+    if nom in noms_up:
+        deja.append(nom)
+    else:
+        ajouter_site(nom, url_desinscription, "", "200"); faits.append(f"disponibilité {nom}")
+    if url_webhook:
+        nw = f"Fournisseur {fournisseur} - Webhook {fournisseur.capitalize()}"
+        if nw in noms_up:
+            deja.append(nw)
+        else:
+            ajouter_site(nw, url_webhook, "", "200"); faits.append(f"disponibilité {nw}")
+    api = API_FOURNISSEURS.get(fournisseur)
+    if api:
+        na = f"Fournisseur {fournisseur} - API {fournisseur.capitalize()}"
+        if na in noms_up:
+            deja.append(na)
+        else:
+            ajouter_site(na, api, "", "200"); faits.append(f"disponibilité {na}")
+    vider_cache()
+    return {"ok": True, "crees": faits, "deja": deja}
+
+
+def etat_surveillance_client(slug: str, domaines: list[str], fournisseur: str = "resend") -> dict:
+    r = resume_espace(slug, fournisseur)
+    if not r.get("configure"):
+        return {"configure": False, "complet": False}
+    cibles = {m["cible"] for m in r["blacklist"]}
+    attendus = set(domaines) | {".".join(d.split(".")[-2:]) for d in domaines}
+    up = {m["nom"] for m in r["uptime"]}
+    manque = sorted(attendus - cibles) + ([] if nom_client(slug, "Desinscription") in up else ["désinscription"])
+    return {"configure": True, "complet": not manque, "manque": manque,
+            "listes_noires": len(r["blacklist"]), "disponibilite": len(r["uptime"])}

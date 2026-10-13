@@ -19,19 +19,66 @@ Règles tenues :
 from __future__ import annotations
 
 import json
+import math
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from infra import controle_html, desinscription, domaines, harmonisation, pg, preferences, rappel, stockage, sweego  # noqa: E402
+from infra import clients, controle_html, desinscription, domaines, fournisseurs, harmonisation, pg, preferences, rappel, stockage, sweego  # noqa: E402
 from jobs import clics, file  # noqa: E402
 from jobs.file import ErreurDefinitive  # noqa: E402
 
 JOB_ENVOYER = "campaign.dispatch_sweego_batch"
+PARIS = ZoneInfo("Europe/Paris")
+
+# ── Fenêtre d'envoi (13/10/2026) ─────────────────────────────────────────────
+# Camille : « le mode avion va faire envoyer quel jour, sur quel créneau, sur quelle plage ? ».
+# Avant : un client envoyait à n'importe quelle heure, week-end compris, son plafond du jour
+# en une rafale (600/min). Désormais chaque lot n'envoie QUE dans la fenêtre de sa campagne,
+# et (client) répartit son plafond du jour heure par heure sur la plage.
+FENETRE_INTERNE = {"debut": 8, "fin": 22, "jours": [1, 2, 3, 4, 5, 6, 7], "etale": False}
+FENETRE_CLIENT = {"debut": 9, "fin": 18, "jours": [1, 2, 3, 4, 5], "etale": True}
+JOURS_FR = ["", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+
+
+def fenetre(camp: dict) -> dict:
+    d = FENETRE_INTERNE if pg.schema_courant() == pg.SCHEMA else FENETRE_CLIENT
+    debut, fin = camp.get("envoi_heure_debut"), camp.get("envoi_heure_fin")
+    f = {"debut": d["debut"] if debut is None else int(debut), "fin": d["fin"] if fin is None else int(fin),
+         "jours": sorted({int(j) for j in (camp.get("envoi_jours") or d["jours"])}) or d["jours"],
+         "etale": d["etale"] if camp.get("envoi_etale") is None else bool(camp.get("envoi_etale"))}
+    if f["fin"] <= f["debut"]:
+        f["fin"] = min(24, f["debut"] + 1)
+    return f
+
+
+def dans_fenetre(f: dict, t: datetime) -> bool:
+    t = t.astimezone(PARIS)
+    return t.isoweekday() in f["jours"] and f["debut"] <= t.hour < f["fin"]
+
+
+def prochaine_ouverture(f: dict, t: datetime) -> datetime:
+    """Prochain début de plage d'un jour autorisé, STRICTEMENT après t (heure de Paris)."""
+    t = t.astimezone(PARIS)
+    for k in range(0, 9):
+        j = (t + timedelta(days=k)).replace(hour=f["debut"], minute=2, second=0, microsecond=0)
+        if j > t and j.isoweekday() in f["jours"]:
+            return j
+    return t + timedelta(days=1)
+
+
+def part_de_la_journee(f: dict, t: datetime) -> float:
+    """Part du plafond du jour autorisée à l'heure t : 1/n de la plage par heure entamée."""
+    if not f["etale"]:
+        return 1.0
+    t = t.astimezone(PARIS)
+    n = max(1, f["fin"] - f["debut"])
+    return max(0.0, min(1.0, (t.hour - f["debut"] + 1) / n))
 FILS_ENVOI = 4
 
 
@@ -69,7 +116,9 @@ def expediteur(c: dict, profil: dict | None, email_hash: str | None = None) -> d
     return {"from_name": (c.get("from_name") or p.get("from_name") or "").strip(),
             "from_email": f"{local}@{d}", "reply_to": c.get("reply_to") or p.get("reply_to"),
             "campaign_type": c.get("campaign_type") or "market",
-            "raison_sociale": p.get("raison_sociale"), "adresse_postale": p.get("adresse_postale")}
+            "raison_sociale": p.get("raison_sociale"), "adresse_postale": p.get("adresse_postale"),
+            # Espace client (SaaS) : le tag `tenant` route les événements Resend vers ce schéma.
+            "tenant": pg.schema_courant()[4:] if pg.schema_courant() != pg.SCHEMA else ""}
 
 
 # ── Contrôles avant envoi ────────────────────────────────────────────────────
@@ -92,7 +141,7 @@ def preflight(campaign_id: str, acteur: str) -> dict:
     def ajoute(cle, ok, libelle, bloquant=True):
         ctrl.append({"cle": cle, "ok": bool(ok), "libelle": libelle, "bloquant": bloquant})
 
-    ajoute("public", c.get("audience") in ("b2c", "b2b"), "Public choisi : particuliers (B2C) ou professionnels (B2B)")
+    ajoute("public", c.get("audience") in ("b2c", "b2b", "mixte"), "Public choisi : particuliers (B2C), professionnels (B2B) ou mixte")
     if c.get("audience") == "b2c":
         r_dom = domaines.regles()
         pros = sum(1 for x in pg.lignes("""SELECT email_normalized FROM recipients WHERE campaign_id = %(c)s
@@ -112,21 +161,23 @@ def preflight(campaign_id: str, acteur: str) -> dict:
     if html.strip():
         an = controle_html.analyser(html, objet=c["subject"] or "", preheader=c["preheader"] or "",
                                     expediteur=profil or {}, url_miroir=desinscription.url_miroir(campaign_id),
-                                    rappel=c.get("rappel"))
+                                    rappel=c.get("rappel"), ligne_entete=c.get("entete_version_en_ligne") is not False)
         bloq = [p["message"] for p in an["problemes"] if p["niveau"] == "bloquant"]
         ajoute("controle_message", not bloq,
                f"Contrôle du message : note {an['score']}/100" + (f" — {'; '.join(bloq)}" if bloq else ", aucun problème bloquant"))
     exp = expediteur(c, profil)
+    fourn = fournisseurs.module()          # Sweego (interne) ou Resend/SES (client)
+    nom_f = fournisseurs.libelle()
     try:
-        verifies = sweego.domaines_verifies()
+        verifies = fourn.domaines_verifies()
     except Exception:  # noqa: BLE001
         verifies = None
     doms = c.get("sending_domains") or ([exp["from_email"].split("@")[1]] if exp else [])
     ajoute("expediteur", bool(exp and exp["from_name"]),
            "Expéditeur renseigné" + (f" : {exp['from_name']} <{exp['from_email']}>" if exp else ""))
     ajoute("domaines", bool(doms) and (verifies is None or all(d in verifies for d in doms)),
-           "Sous-domaine(s) vérifié(s) chez Sweego : " + (", ".join(doms) or "aucun")
-           + ("" if verifies is not None else " (liste Sweego illisible)"))
+           f"Sous-domaine(s) vérifié(s) chez {nom_f} : " + (", ".join(doms) or "aucun")
+           + ("" if verifies is not None else f" (liste {nom_f} illisible)"))
     # Réputation d'envoi (Camille, 27/09) : IP Sweego et domaine(s) d'envoi absents des listes
     # noires, d'après HetrixTools. Listé → BLOQUANT ; non vérifiable → avertissement.
     try:
@@ -154,21 +205,22 @@ def preflight(campaign_id: str, acteur: str) -> dict:
     champs = []
     if exp and html.strip() and (c["subject"] or "").strip():
         # Le corps exact qu'enverrait un vrai mail, contrôlé champ par champ (doc Sweego).
-        essai = sweego.envoyer_un(destinataire="controle@example.com", subject=c["subject"],
+        essai = fourn.envoyer_un(destinataire="controle@example.com", subject=c["subject"],
                                   html_str=html, texte="x", expediteur={**exp, "_corps_seulement": True},
                                   campagne=f"mm-{campaign_id}", tags=[etiquette(campaign_id)])
         if essai.get("corps"):
-            champs = sweego.valider_corps(essai["corps"], verifies)
+            champs = fourn.valider_corps({**essai["corps"], "_marketing": False} if nom_f != "Sweego" else essai["corps"], verifies)
         ajoute("champs_sweego", bool(champs) and all(x["ok"] for x in champs),
-               "Requête Sweego conforme à la doc (" + (f"{sum(x['ok'] for x in champs)}/{len(champs)} champs" if champs else essai.get("erreur", "")) + ")")
-        sw = sweego.envoyer_un(destinataire=exp["from_email"], subject=c["subject"],
+               f"Requête {nom_f} conforme à la doc (" + (f"{sum(x['ok'] for x in champs)}/{len(champs)} champs" if champs else essai.get("erreur", "")) + ")")
+        sw = fourn.envoyer_un(destinataire=exp["from_email"], subject=c["subject"],
                                html_str=desinscription.pied_de_mail(html, 0, exp["from_name"]),
                                texte=sweego.html_vers_texte(html), expediteur=exp,
                                # Étiquette à part : un test à blanc apparaît quand même
                                # dans les logs Sweego et fausserait les stats de la campagne.
                                campagne="mm-preflight", tags=["mm-preflight"],
+                               url_desinscription=desinscription.url(0),
                                dry_run=True)
-    ajoute("sweego", sw.get("ok"), "Sweego accepte le message (test à blanc, rien n'est envoyé)"
+    ajoute("sweego", sw.get("ok"), f"{nom_f} accepte le message (test à blanc, rien n'est envoyé)"
            + ("" if sw.get("ok") else f" — {sw.get('erreur')}"))
 
     ok = all(x["ok"] for x in ctrl if x["bloquant"])
@@ -215,11 +267,16 @@ def autoriser(campaign_id: str, acteur: str) -> dict:
                     {"c": campaign_id,
                      "cs": json.dumps({"autorise_par": acteur, "le": datetime.now(timezone.utc),
                                        "preflight": snap, "un_pour_un": True}, default=str),
-                     "pc": json.dumps({"fournisseur": "sweego", "route": "/send (1 destinataire)",
+                     "pc": json.dumps({"fournisseur": fournisseurs.nom(), "route": "1 destinataire par appel",
                                        "etiquette": etiquette(campaign_id),
                                        "profil": {k: profil[k] for k in ("from_name", "from_email", "reply_to", "sending_domain")}
                                        if profil else None}, default=str)})
         _audit(cur, campaign_id, "user", acteur, "sending.authorized", "Envoi autorisé")
+    if pg.schema_courant() != pg.SCHEMA:
+        # Espace client : routage par messagerie (vagues horaires, capacité apprise, warm-up).
+        from jobs import routage
+        routage.inscrire(campaign_id, acteur)
+        return {"ok": True, "routage": True}
     n = empiler_lots(campaign_id)
     return {"ok": True, "lots_empiles": n}
 
@@ -235,6 +292,11 @@ def empiler_lots(campaign_id: str) -> int:
     # des lots d'envoi existent déjà (le mode a pu changer en cours de route).
     if c and c["dispatch_mode"] == "after_validation" and c["restants"]:
         return 0
+    # Campagne routée : les nouveaux lots validés rejoignent la RÉSERVE de l'agent de routage.
+    from jobs import routage
+    if routage.est_routee(campaign_id):
+        return pg.ecrire("""UPDATE sending_batches SET status = 'scheduled'
+                             WHERE campaign_id = %(c)s AND status = 'pending'""", {"c": campaign_id}) and 0
     n = 0
     for sb in pg.lignes("""SELECT id, sequence_number FROM sending_batches
                             WHERE campaign_id = %(c)s AND status = 'pending'
@@ -248,7 +310,9 @@ def empiler_lots(campaign_id: str) -> int:
 
 # ── Un lot d'envoi ───────────────────────────────────────────────────────────
 
-def envoyer_lot(job: dict, *, envoyeur=sweego.envoyer_un) -> dict:
+def envoyer_lot(job: dict, *, envoyeur=None) -> dict:
+    # Fournisseur de l'espace courant : Sweego en interne, Resend/SES pour un client.
+    envoyeur = envoyeur or fournisseurs.module().envoyer_un
     sb_id = (job.get("payload") or {}).get("sending_batch_id")
     with pg.connexion() as cur:
         cur.execute("""SELECT sb.*, c.status AS c_status, c.subject, c.html_storage_key,
@@ -274,7 +338,8 @@ def envoyer_lot(job: dict, *, envoyeur=sweego.envoyer_un) -> dict:
     html = sweego.nettoyer_html(html)
     # Script de vérification : une seule ligne d'en-tête, un seul pré-en-tête.
     html = harmonisation.harmoniser(html, preheader=camp.get("preheader") or "",
-                                    url_miroir=desinscription.url_miroir(cid))[0]
+                                    url_miroir=desinscription.url_miroir(cid),
+                                    ligne_entete=camp.get("entete_version_en_ligne") is not False)[0]
     # Version texte rédigée à l'étape Message si elle existe, sinon conversion automatique.
     texte = (camp.get("text_content") or "").strip() or sweego.html_vers_texte(html)
     tag = etiquette(cid)
@@ -304,11 +369,34 @@ def envoyer_lot(job: dict, *, envoyeur=sweego.envoyer_un) -> dict:
                          WHERE sending_batch_id = %(s)s AND send_status = 'queued' ORDER BY id""",
                      {"s": sb_id})
 
+    # Warm-up (espaces clients) : chaque adresse expéditrice a un plafond du jour ; ce qui
+    # dépasse reste « queued » et le lot repart demain matin. Une adresse sans plan est refusée.
+    reste_demain = 0
+    fen = fenetre(camp)
+    maintenant = datetime.now(PARIS)
+    if not dans_fenetre(fen, maintenant):
+        # Hors de la fenêtre de la campagne : rien ne part, le lot attend la prochaine ouverture.
+        ouverture = prochaine_ouverture(fen, maintenant)
+        pg.ecrire("UPDATE sending_batches SET status = 'pending' WHERE id = %(s)s", {"s": sb_id})
+        file.empiler(JOB_ENVOYER, campaign_id=cid, payload={"sending_batch_id": str(sb_id)},
+                     idempotency_key=f"dispatch:{sb_id}:{ouverture.isoformat(timespec='hours')}",
+                     priority=50 + sb["sequence_number"], run_after=ouverture)
+        return {"lot": sb["sequence_number"], "hors_fenetre": True, "reprise": ouverture.isoformat()}
+    part = part_de_la_journee(fen, maintenant)
+    from jobs import routage
+    if routage.est_routee(cid):
+        part = 1.0            # la vague est déjà dimensionnée par l'agent (heure, messagerie, warm-up)
+    if pg.schema_courant() != pg.SCHEMA:
+        dest, reste_demain = _plafond_warmup(camp, profil, dest, part)
+
     reglage = pg.ligne("SELECT max_rate_per_minute FROM settings")
     piege = bool(clics.regles().get("piege_actif", True))
     rappel_actif = bool((camp.get("rappel") or {}).get("actif"))
     intervalle = 60.0 / max(1, int(reglage["max_rate_per_minute"]))
     verrou, prochain = threading.Lock(), [time.monotonic()]
+    # Quota du fournisseur atteint (ex. Resend gratuit : 100/jour) : on arrête le lot proprement,
+    # les destinataires restants gardent leur place pour la prochaine ouverture (pas d'« échec »).
+    quota_atteint = threading.Event()
 
     def cadence():
         with verrou:
@@ -318,6 +406,8 @@ def envoyer_lot(job: dict, *, envoyeur=sweego.envoyer_un) -> dict:
             time.sleep(attente)
 
     def un(d):
+        if quota_atteint.is_set():
+            return {"ok": False, "reporte": True}
         cadence()
         exp = expediteur(camp, profil, d["email_hash"])
         corps_html = desinscription.pied_de_mail(html, d["id"], exp["from_name"],
@@ -334,13 +424,18 @@ def envoyer_lot(job: dict, *, envoyeur=sweego.envoyer_un) -> dict:
                      expediteur=exp,
                      campagne=f"mm-{cid}", tags=[tag],
                      url_desinscription=desinscription.url(d["id"]))
+        if not r.get("ok") and (r.get("quota") or r.get("statut") == 429):
+            quota_atteint.set()
+            return {"ok": False, "reporte": True, "erreur": r.get("erreur")}
         # Écrit tout de suite : si le worker meurt en route, on sait qui est parti.
         if r.get("ok"):
             pg.ecrire("""UPDATE recipients SET send_status = 'submitted', submitted_at = now(),
-                                sweego_message_id = %(u)s,
+                                sweego_message_id = %(u)s, provider_message_id = %(u)s,
+                                provider = %(pv)s, from_email = %(fe)s,
                                 provider_raw_metadata = %(m)s::jsonb, updated_at = now()
                           WHERE id = %(i)s AND send_status = 'queued'""",
-                      {"i": d["id"], "u": r.get("swg_uid"),
+                      {"i": d["id"], "u": r.get("swg_uid"), "pv": r.get("provider") or "sweego",
+                       "fe": exp["from_email"],
                        "m": json.dumps({"transaction_id": r.get("transaction_id")})})
         else:
             pg.ecrire("""UPDATE recipients SET send_status = 'failed', updated_at = now(),
@@ -351,9 +446,12 @@ def envoyer_lot(job: dict, *, envoyeur=sweego.envoyer_un) -> dict:
         return r
 
     with ThreadPoolExecutor(FILS_ENVOI) as ex:
-        res = list(ex.map(un, dest))
+        # `meme_espace` : sans lui, les fils écriraient les statuts d'un client dans l'espace interne.
+        res = list(ex.map(pg.meme_espace(un), dest))
     acceptes = sum(1 for r in res if r.get("ok"))
-    rejetes = len(res) - acceptes
+    reportes = sum(1 for r in res if r.get("reporte"))
+    rejetes = len(res) - acceptes - reportes
+    reste_demain += reportes
     erreurs = sorted({r.get("erreur") for r in res if not r.get("ok")} - {None})[:5]
 
     with pg.connexion() as cur:
@@ -361,13 +459,48 @@ def envoyer_lot(job: dict, *, envoyeur=sweego.envoyer_un) -> dict:
                               completed_at = now(), accepted_count = %(a)s, rejected_count = %(r)s,
                               error_message = %(e)s WHERE id = %(s)s""",
                     {"s": sb_id, "a": acceptes, "r": rejetes,
-                     "st": "completed" if acceptes or not rejetes else "failed",
+                     "st": "pending" if reste_demain else ("completed" if acceptes or not rejetes else "failed"),
                      "e": "; ".join(erreurs) or None})
         _audit(cur, cid, "worker", None, "sending.batch_dispatched",
                f"Lot {sb['sequence_number']} : {acceptes} mail(s) parti(s)"
                + (f", {rejetes} refusé(s)" if rejetes else ""), {"erreurs": erreurs})
+        if reste_demain:
+            _audit(cur, cid, "worker", None, "sending.warmup_cap",
+                   f"Lot {sb['sequence_number']} : {reste_demain} destinataire(s) en attente"
+                   + (" (quota du fournisseur atteint)" if reportes else
+                      " (étalement sur la journée)" if part < 1 else " (plafond de warm-up du jour atteint)"))
         _terminer_si_fini(cur, cid)
-    return {"lot": sb["sequence_number"], "acceptes": acceptes, "rejetes": rejetes}
+    if reste_demain:
+        # Étalement : l'heure suivante si la plage n'est pas finie (et pas de quota fournisseur) ;
+        # sinon : la prochaine ouverture (jour autorisé suivant).
+        dans_une_heure = (maintenant + timedelta(hours=1)).replace(minute=2, second=0, microsecond=0)
+        if part < 1 and not reportes and dans_fenetre(fen, dans_une_heure):
+            reprise = dans_une_heure
+        else:
+            reprise = prochaine_ouverture(fen, maintenant.replace(hour=23, minute=59))
+        file.empiler(JOB_ENVOYER, campaign_id=cid, payload={"sending_batch_id": str(sb_id)},
+                     idempotency_key=f"dispatch:{sb_id}:{reprise.isoformat(timespec='hours')}",
+                     priority=50 + sb["sequence_number"], run_after=reprise)
+    return {"lot": sb["sequence_number"], "acceptes": acceptes, "rejetes": rejetes, "reste_demain": reste_demain}
+
+
+def _plafond_warmup(camp: dict, profil: dict | None, dest: list[dict], part: float = 1.0) -> tuple[list[dict], int]:
+    """Garde, par adresse expéditrice, au plus (plafond du jour × part de la journée écoulée
+    − déjà envoyés aujourd'hui). `part` < 1 = étalement heure par heure sur la plage."""
+    par_adresse: dict[str, list[dict]] = {}
+    for d in dest:
+        par_adresse.setdefault(expediteur(camp, profil, d["email_hash"])["from_email"].lower(), []).append(d)
+    garde, reste = [], 0
+    for adresse, lot in par_adresse.items():
+        exp = pg.ligne("SELECT * FROM expediteurs WHERE lower(adresse) = %(a)s AND actif", {"a": adresse})
+        cap = math.ceil((clients.plafond_du_jour(exp) if exp else 0) * part)
+        deja = pg.valeur("""SELECT count(*) FROM recipients WHERE lower(from_email) = %(a)s
+                              AND submitted_at >= date_trunc('day', now() AT TIME ZONE 'Europe/Paris') AT TIME ZONE 'Europe/Paris'""",
+                         {"a": adresse}) or 0
+        n = max(0, cap - int(deja))
+        garde += lot[:n]
+        reste += len(lot) - min(n, len(lot))
+    return garde, reste
 
 
 def _terminer_si_fini(cur, cid) -> None:
@@ -412,6 +545,12 @@ def synchroniser(campaign_id: str) -> dict:
     c = pg.ligne("SELECT started_at FROM campaigns WHERE id = %(c)s", {"c": campaign_id})
     if not c or not c["started_at"]:
         return {"ok": False, "raison": "rien n'est encore parti"}
+    if fournisseurs.nom() != "sweego":
+        # Espace client (Resend/SES) : les statuts arrivent en direct par le webhook signé,
+        # il n'y a pas de journal à relire — et surtout jamais celui de Sweego.
+        n = pg.valeur("SELECT count(*) FROM recipients WHERE campaign_id = %(c)s AND submitted_at IS NOT NULL",
+                      {"c": campaign_id}) or 0
+        return {"ok": True, "source": "webhook", "fournisseur": fournisseurs.nom(), "envoyes": int(n)}
     debut = (c["started_at"] - timedelta(days=1)).date().isoformat()
     fin = (date.today() + timedelta(days=1)).isoformat()
     logs = sweego.logs_campagne(etiquette(campaign_id), debut, fin)

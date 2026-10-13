@@ -576,16 +576,7 @@ def decide(site: str = SITE, ignorer_grace: bool = False) -> dict:
         return {"action": "resume", "why": f"statut '{pstatus}' — relance", "current": cur,
                 "valid": int(prog.get("valid") or 0)}
 
-    # Quota Basile épuisé (30/09) : une passe sans Basile rentre à vide et consomme quand même
-    # une cible de la période (28/08 : 15 passes vides, 30 cibles grillées). On attend la remise
-    # à zéro du 1er du mois (UTC) au lieu de brûler la file.
-    try:
-        import basile_quota
-        if basile_quota.restant() <= 0:
-            return {"action": "skip", "why": "quota Basile du mois épuisé — reprise automatique "
-                                             "à sa remise à zéro (1er du mois, 00:00 UTC)"}
-    except Exception as e:  # noqa: BLE001
-        print(f"[autoscrape] quota Basile illisible ({e}) — on continue", flush=True)
+    # (13/10) Basile retiré : plus de garde sur son quota — Serper est la seule source.
 
     worked = _night_worked(st)
     if _max_cibles() and len(worked) >= _max_cibles():

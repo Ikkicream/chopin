@@ -112,6 +112,55 @@ def demarrer(campaign_id: str, acteur: str, part_basse: float = PART_BASSE) -> d
     return {"ok": True}
 
 
+def inscrire(campaign_id: str, acteur: str) -> None:
+    """Espace client (13/10/2026) : la campagne autorisée passe en ROUTAGE au lieu de partir lot par lot.
+    Ses lots vont en réserve ; l'agent envoie vague par vague, par messagerie, dans la fenêtre de la
+    campagne, sous le plafond de warm-up. Les contrôles ont déjà été faits par `envoi.autoriser`."""
+    appliquer_schema()
+    with pg.connexion() as cur:
+        cur.execute("""UPDATE sending_batches SET status = 'scheduled'
+                        WHERE campaign_id = %(c)s AND status = 'pending'""", {"c": campaign_id})
+        cur.execute("""INSERT INTO routage_campagnes (campaign_id, actif, part_basse, prochaine_vague, par)
+                       VALUES (%(c)s, true, %(p)s, now(), %(a)s)
+                       ON CONFLICT (campaign_id) DO UPDATE SET actif = true, prochaine_vague = now(),
+                              suspendu_motif = NULL, termine_le = NULL""",
+                    {"c": campaign_id, "p": PART_BASSE, "a": acteur})
+        envoi._audit(cur, campaign_id, "user", acteur, "routage.start",
+                     "Routage par messagerie : vagues horaires dans la fenêtre de la campagne, sous le plafond de warm-up")
+
+
+def est_routee(campaign_id: str) -> bool:
+    try:
+        return bool(pg.valeur("SELECT actif FROM routage_campagnes WHERE campaign_id = %(c)s", {"c": campaign_id}))
+    except Exception:  # noqa: BLE001 — table absente : pas de routage
+        return False
+
+
+def _borner_warmup(campaign_id: str, plan: list[dict]) -> list[dict]:
+    """Budget de la vague = part de warm-up de l'heure (adresse expéditrice), servie dans l'ordre du
+    plan (priorité 1 d'abord). Une vague ne dépasse jamais ce que le warm-up autorise à cette heure."""
+    import math
+    from infra import clients
+    camp = pg.ligne("SELECT * FROM campaigns WHERE id = %(c)s", {"c": campaign_id})
+    profil = envoi.profil_defaut()
+    exp = envoi.expediteur(camp, profil) or {}
+    adresse = (exp.get("from_email") or "").lower()
+    e = pg.ligne("SELECT * FROM expediteurs WHERE lower(adresse) = %(a)s AND actif", {"a": adresse})
+    if not e:
+        return [{**p, "volume": 0, "raison": f"aucun plan de warm-up pour {adresse or 'l’expéditeur'}"} for p in plan]
+    part = envoi.part_de_la_journee(envoi.fenetre(camp), datetime.now(PARIS))
+    cap = math.ceil(min(clients.plafond_du_jour(e), e.get("plafond_fournisseur") or 10**9) * part)
+    deja = pg.valeur("""SELECT count(*) FROM recipients WHERE lower(from_email) = %(a)s AND submitted_at >=
+                         date_trunc('day', now() AT TIME ZONE 'Europe/Paris') AT TIME ZONE 'Europe/Paris'""", {"a": adresse}) or 0
+    budget = max(0, cap - int(deja))
+    out = []
+    for p in sorted(plan, key=lambda x: x.get("priorite") or 9):
+        v = min(p["volume"], budget)
+        budget -= v
+        out.append({**p, "volume": v, "raison": p["raison"] + (f" · bornée par le warm-up ({cap} à cette heure)" if v < p["volume"] else "")})
+    return out
+
+
 # ── Priorités et plan d'une vague (fonctions pures testées) ─────────────────────
 
 def taux_lisse(ouverts: int, livres: int) -> float:
@@ -260,6 +309,8 @@ def vague(campaign_id: str) -> dict:
             envoi._audit(cur, campaign_id, "worker", "routage", "routage.exclusion",
                          " ; ".join(f"{capacite.NOMS.get(g, g)} : {m}" for g, m in nouvelles.items()))
     plan = planifier(restants, _taux_par_groupe(identite), _capacites(identite), float(rc["part_basse"]), exclus)
+    if pg.schema_courant() != pg.SCHEMA:
+        plan = _borner_warmup(campaign_id, plan)
     choisis: list[int] = []
     numero = (pg.valeur("SELECT COALESCE(max(numero), 0) FROM routage_vagues WHERE campaign_id = %(c)s", {"c": campaign_id}) or 0) + 1
     lignes_plan = []
@@ -297,11 +348,15 @@ def vague(campaign_id: str) -> dict:
 def tour() -> list[dict]:
     """Appelé par le worker : lance les vagues dues des campagnes routées, dans la fenêtre 8h-22h."""
     appliquer_schema()
-    if not dans_fenetre():
+    client = pg.schema_courant() != pg.SCHEMA
+    if not client and not dans_fenetre():
         return []
     out = []
-    for rc in pg.lignes("""SELECT r.campaign_id FROM routage_campagnes r JOIN campaigns c ON c.id = r.campaign_id
+    for rc in pg.lignes("""SELECT r.campaign_id, c.* FROM routage_campagnes r JOIN campaigns c ON c.id = r.campaign_id
                             WHERE r.actif AND r.prochaine_vague <= now() AND c.status = 'sending'"""):
+        # Espace client : la fenêtre de LA campagne (jours + plage) — 13/10/2026.
+        if client and not envoi.dans_fenetre(envoi.fenetre(rc), datetime.now(PARIS)):
+            continue
         try:
             out.append({"campaign_id": str(rc["campaign_id"]), **vague(str(rc["campaign_id"]))})
         except Exception as e:  # noqa: BLE001

@@ -24,8 +24,8 @@ from zoneinfo import ZoneInfo
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from infra import pg  # noqa: E402
-from jobs import analyze_csv, capacite, clics, envoi, file, rebonds, risque_adresses, routage, score_clics, validation  # noqa: E402
+from infra import clients, pg, sante_compte  # noqa: E402
+from jobs import analyze_csv, apprentissage, capacite, clics, envoi, file, rebonds, risque_adresses, routage, score_clics, validation  # noqa: E402
 from jobs.file import ErreurDefinitive  # noqa: E402
 
 EXECUTEURS = {analyze_csv.JOB_TYPE: analyze_csv.executer, **validation.EXECUTEURS,
@@ -73,6 +73,69 @@ def _liberer_jobs_de_workers_morts() -> int:
     return n
 
 
+def _executer(job: dict) -> None:
+    """Exécute un job tiré dans le schéma COURANT (interne ou client)."""
+    _battement("travail", job)
+    debut = time.time()
+    ou = pg.schema_courant()
+    _log(f"[{ou}] job {job['id']} {job['job_type']} (essai {job['attempts']}/{job['max_attempts']})")
+    try:
+        resultat = EXECUTEURS[job["job_type"]](job)
+        file.terminer(job["id"], resultat)
+        _log(f"[{ou}] job {job['id']} terminé en {time.time() - debut:.0f} s")
+    except ErreurDefinitive as e:
+        r = file.echouer(job["id"], str(e), definitif=True)
+        _log(f"[{ou}] job {job['id']} ÉCHEC DÉFINITIF : {e} → {r}")
+    except Exception as e:  # noqa: BLE001
+        r = file.echouer(job["id"], f"{type(e).__name__}: {e}")
+        _log(f"[{ou}] job {job['id']} échec transitoire : {e} → {r}")
+        traceback.print_exc()
+
+
+_derniere_capacite_client: dict[str, float] = {}
+
+
+def _tour_clients(menage: bool) -> bool:
+    """SaaS (13/10/2026) : chaque espace client a sa propre file. Un job au plus par client
+    et par tour, pour qu'aucun client n'affame les autres. Les agents propres à Sweego
+    (routage par IP, relecture des logs, rebonds du compte, capacité) ne tournent PAS ici :
+    un client n'envoie que par Resend/SES, ses événements arrivent par webhook.
+    Rend True si au moins un job a été exécuté."""
+    fait = False
+    try:
+        fiches = [c for c in clients.lister() if c["statut"] == "actif"]
+    except Exception as e:  # noqa: BLE001
+        _log(f"clients illisibles : {e}")
+        return False
+    for c in fiches:
+        if _arret:
+            break
+        try:
+            with pg.espace(c["schema_pg"]):
+                if menage:
+                    n = file.liberer_orphelins(minutes=180) + _liberer_jobs_de_workers_morts()
+                    if n:
+                        _log(f"[{c['slug']}] {n} job(s) orphelin(s) rendu(s) à la file")
+                for cid in envoi.declencher_programmations():
+                    _log(f"[{c['slug']}] campagne {cid} : départ programmé déclenché")
+                # Délivrabilité (13/10/2026) : capacité apprise par messagerie (événements Resend) toutes
+                # les 15 min, et vagues de routage dues (dans la fenêtre de chaque campagne).
+                if time.time() - _derniere_capacite_client.get(c["slug"], 0) > 900:
+                    r = capacite.tourner()
+                    if r.get("ingeres"):
+                        _log(f"[{c['slug']}] capacité : {r}")
+                    _derniere_capacite_client[c["slug"]] = time.time()
+                for r in routage.tour():
+                    _log(f"[{c['slug']}] routage : {r.get('campaign_id', '')[:8]} {({k: v for k, v in r.items() if k != 'plan'})}")
+                job = file.tirer(list(EXECUTEURS))
+                if job:
+                    _executer(job)
+                    fait = True
+        except Exception as e:  # noqa: BLE001 — un client en erreur ne bloque pas les autres
+            _log(f"[{c['slug']}] tour en erreur : {e}")
+    return fait
+
+
 def _stop(*_):
     global _arret
     _arret = True
@@ -96,7 +159,10 @@ def boucle() -> None:
     dernier_routage = 0.0
     dernier_rebonds = 0.0
     jour_risque = None                              # date (Paris) du dernier apprentissage
+    jour_contenu = None                             # date (Paris) du dernier tour de l'agent « message »
     derniere_synchro = 0.0
+    dernier_menage_clients = 0.0
+    derniere_sante_clients = 0.0
     while not _arret:
         _battement("attente")
         if time.time() - dernier_menage > 300:
@@ -145,6 +211,24 @@ def boucle() -> None:
             except Exception as e:  # noqa: BLE001
                 _log(f"risque adresses non réappris : {e}")
             jour_risque = maintenant_paris.date()
+        if maintenant_paris.hour == apprentissage.HEURE_PARIS and jour_contenu != maintenant_paris.date():
+            # Agent d'apprentissage du message (jobs/apprentissage.py) : 13/10/2026 → 13/01/2027,
+            # rapproche l'analyse de chaque message de ses résultats réels, ajuste la note.
+            try:
+                r = apprentissage.tourner()
+                _log(f"apprentissage message : {r.get('resume') or r.get('raison')}")
+            except Exception as e:  # noqa: BLE001
+                _log(f"apprentissage message en erreur : {e}")
+            jour_contenu = maintenant_paris.date()
+        if time.time() - derniere_sante_clients > 3600:
+            # Bilan de santé de chaque compte client (infra/sante_compte.py) : domaine, DNS,
+            # HetrixTools (complété par l'API si besoin), rebonds, plaintes, webhook, warm-up.
+            try:
+                for r in sante_compte.tourner():
+                    _log(f"santé compte : {r}")
+            except Exception as e:  # noqa: BLE001
+                _log(f"santé des comptes en erreur : {e}")
+            derniere_sante_clients = time.time()
         if time.time() - dernier_capacite > 900:
             # Pilotage adaptatif (jobs/capacite.py) : apprend la capacité par file (IP + identité +
             # flux + messagerie) à partir des réponses SMTP. Conseil seulement : n'envoie rien.
@@ -177,6 +261,10 @@ def boucle() -> None:
                 _log(f"campagne {cid} : départ programmé déclenché")
         except Exception as e:  # noqa: BLE001
             _log(f"programmations illisibles : {e}")
+        menage_clients = time.time() - dernier_menage_clients > 300
+        if menage_clients:
+            dernier_menage_clients = time.time()
+        fait_clients = _tour_clients(menage_clients)
         try:
             job = file.tirer(list(EXECUTEURS))
         except Exception as e:  # noqa: BLE001
@@ -184,23 +272,10 @@ def boucle() -> None:
             time.sleep(10)
             continue
         if not job:
-            time.sleep(PAUSE_VIDE_S)
+            if not fait_clients:
+                time.sleep(PAUSE_VIDE_S)
             continue
-
-        _battement("travail", job)
-        debut = time.time()
-        _log(f"job {job['id']} {job['job_type']} (essai {job['attempts']}/{job['max_attempts']})")
-        try:
-            resultat = EXECUTEURS[job["job_type"]](job)
-            file.terminer(job["id"], resultat)
-            _log(f"job {job['id']} terminé en {time.time() - debut:.0f} s")
-        except ErreurDefinitive as e:
-            r = file.echouer(job["id"], str(e), definitif=True)
-            _log(f"job {job['id']} ÉCHEC DÉFINITIF : {e} → {r}")
-        except Exception as e:  # noqa: BLE001
-            r = file.echouer(job["id"], f"{type(e).__name__}: {e}")
-            _log(f"job {job['id']} échec transitoire : {e} → {r}")
-            traceback.print_exc()
+        _executer(job)
     _battement("arrêté")
 
 

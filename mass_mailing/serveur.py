@@ -19,6 +19,7 @@ depuis /home/autoblog/genesis.
 from __future__ import annotations
 
 import hmac
+import json
 import os
 import secrets
 import sys
@@ -32,8 +33,8 @@ from fastapi.responses import JSONResponse
 ICI = Path(__file__).resolve().parent
 sys.path.insert(0, str(ICI))          # les modules de Mass Email s'importent en `infra.*`, `jobs.*`
 
-from infra import auth, pg, stockage  # noqa: E402
-from api import routes  # noqa: E402
+from infra import auth, clients, pg, stockage  # noqa: E402
+from api import routes, saas  # noqa: E402
 from jobs.clics import enregistrer_webhook  # noqa: E402
 
 app = FastAPI(title="Mass Email", docs_url=None, redoc_url=None, openapi_url=None)
@@ -53,11 +54,48 @@ def _jeton(request: Request) -> str:
 @app.middleware("http")
 async def controle_acces(request: Request, suite):
     chemin = request.url.path
-    if chemin.startswith("/api/mass-mailing"):
+    if chemin.startswith("/api/mass-mailing") or chemin.startswith("/api/mm-admin"):
         u = auth.session(_jeton(request))
         if not u:
             return JSONResponse({"detail": "Session Mass Email requise"}, status_code=401)
-        request.state.session = {"role": u["role"], "username": u["identifiant"]}
+        # SaaS (13/10) : chaque requête travaille dans le schéma d'UN client.
+        #  - compte client  → son schéma, et lui seul (aucun en-tête ne peut l'en faire sortir) ;
+        #  - superadmin     → l'espace interne, ou le client choisi par l'en-tête X-MM-Client.
+        if u["role"] == "client":
+            if u.get("client_statut") != "actif":
+                return JSONResponse({"detail": "Espace client suspendu"}, status_code=403)
+            if chemin.startswith("/api/mm-admin"):
+                return JSONResponse({"detail": "Réservé au superadmin"}, status_code=403)
+            schema, client = u["client_schema"], u["client_slug"]
+        else:
+            client = (request.headers.get("x-mm-client") or "").strip().lower()
+            if client:
+                fiche = clients.par_slug(client)
+                if not fiche:
+                    return JSONResponse({"detail": f"Client inconnu : {client}"}, status_code=404)
+                schema = fiche["schema_pg"]
+            else:
+                schema = pg.SCHEMA
+        request.state.session = {"role": u["role"], "username": u["identifiant"], "prenom": u.get("prenom"),
+                                 "client": client or None, "schema": schema}
+        jeton_schema = pg.poser_schema(schema)
+        try:
+            return await suite(request)
+        finally:
+            pg._SCHEMA_COURANT.reset(jeton_schema)
+    if chemin.startswith("/api/public/mass-mailing"):
+        # Liens publics d'un espace client : `e=<slug>`. Les signatures dépendent de l'espace
+        # (desinscription._secret), donc changer `e` à la main ne fait qu'invalider le lien.
+        e = (request.query_params.get("e") or "").strip().lower()
+        if e:
+            fiche = clients.par_slug(e)
+            if not fiche:
+                return JSONResponse({"detail": "lien invalide"}, status_code=404)
+            jeton_schema = pg.poser_schema(fiche["schema_pg"])
+            try:
+                return await suite(request)
+            finally:
+                pg._SCHEMA_COURANT.reset(jeton_schema)
     return await suite(request)
 
 
@@ -68,8 +106,12 @@ def moi(request: Request):
     u = auth.session(_jeton(request))
     if not u:
         return JSONResponse({"ok": False, "detail": "non connecté"}, status_code=401)
-    return {"ok": True, "username": u["identifiant"], "role": u["role"], "email": u["email"],
-            "mfa_enabled": True, "application": "mass-email"}
+    return {"ok": True, "username": u["identifiant"], "role": u["role"], "email": u["email"], "prenom": u.get("prenom"),
+            "mfa_enabled": True, "application": "mass-email",
+            "client": u.get("client_slug"),
+            "fournisseur": (clients.par_slug(u["client_slug"]) or {}).get("fournisseur") if u.get("client_slug") else None,
+            "clients": ([{"slug": c["slug"], "nom": c["nom"], "statut": c["statut"], "fournisseur": c["fournisseur"]}
+                                                         for c in clients.lister()] if u["role"] == "superadmin" else None)}
 
 
 @app.get("/api/ui-build")
@@ -106,7 +148,7 @@ async def connexion(request: Request):
         return JSONResponse({"ok": False, "detail": "Identifiant, mot de passe ou code incorrect."}, status_code=401)
     _ECHECS.pop(ip, None)
     return {"ok": True, "token": auth.ouvrir_session(u["id"], ip, request.headers.get("user-agent") or ""),
-            "user": {"username": u["identifiant"], "role": u["role"]}}
+            "user": {"username": u["identifiant"], "role": u["role"], "client": u.get("client_id")}}
 
 
 @app.post("/api/mm-auth/deconnexion")
@@ -173,11 +215,38 @@ async def webhook(request: Request, token: str = ""):
     return {"ok": True, "ranges": ranges}
 
 
+# ── Webhook Resend (espaces clients, SaaS 13/10) ─────────────────────────────
+# Un seul endpoint pour le compte Resend ; signature Svix obligatoire ; le tag `tenant`
+# de chaque mail désigne le schéma client où ranger l'événement.
+@app.get("/api/public/mm/resend/webhook")
+def webhook_resend_sante():
+    """Pour la surveillance (HetrixTools) : l'endpoint répond et son secret est en place.
+    Les vrais événements arrivent en POST signé."""
+    from jobs import resend_webhook
+    return {"ok": True, "secret": bool(resend_webhook._secret())}
+
+
+@app.post("/api/public/mm/resend/webhook")
+async def webhook_resend(request: Request):
+    from jobs import resend_webhook
+    brut = await request.body()
+    h = request.headers
+    if not resend_webhook.signature_valide(brut, h.get("svix-id", ""), h.get("svix-timestamp", ""),
+                                           h.get("svix-signature", "")):
+        return JSONResponse({"ok": False, "detail": "signature invalide"}, status_code=401)
+    try:
+        evenement = json.loads(brut)
+    except ValueError:
+        return JSONResponse({"ok": False, "detail": "corps illisible"}, status_code=400)
+    return resend_webhook.traiter(evenement, h.get("svix-id", ""))
+
+
 @app.get("/api/public/mass-mailing/sante")
 def sante():
     return {"ok": True, "base": pg.sante(), "service": "mass-email"}
 
 
+app.include_router(saas.router)
 app.include_router(routes.router)
 app.include_router(routes.public_router)
 

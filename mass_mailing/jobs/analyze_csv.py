@@ -51,6 +51,12 @@ EN_TETES = {"email", "emails", "e-mail", "e-mails", "mail", "mails", "courriel",
 # campagne vers une audience que personne n'a validée.
 STATUTS_MODIFIABLES = ("draft", "ready_for_validation", "validation_issue", "ready_to_schedule")
 
+# Fichier DÉJÀ vérifié par Mailnjoy (Camille, 13/10 : « sinon ça me coûte 2 fois le
+# traitement ») : colonnes de résultat reconnues dans l'en-tête, comparées comme EN_TETES.
+COLONNES_STATUT = {"status", "statut", "result", "resultat", "verdict", "state", "etat",
+                   "mailnjoy", "mailnjoy status", "validation", "email status", "statut email"}
+COLONNES_CATEGORIE = {"category", "categorie", "quality", "qualite", "safety", "risk", "risque"}
+
 APERCU_LIGNES = 10
 ECHANTILLON_ERREURS = 20
 
@@ -173,12 +179,21 @@ def analyser(donnees: bytes, en_tete: bool | None = None) -> dict:
     # L'en-tête est la première ligne NON VIDE, pas forcément la ligne 1.
     debut = 0
     nom_colonne = None
+    col_email, col_statut, col_categorie = 0, None, None
     if avec_en_tete:
         while debut < len(lignes) and not (lignes[debut] and lignes[debut][0].strip()):
             debut += 1
         if debut < len(lignes):
-            nom_colonne = lignes[debut][0].strip()[:200]
+            entete = [_libelle(x) for x in lignes[debut]]
+            # Export d'un outil (Mailnjoy…) : l'email n'est pas toujours en 1re colonne.
+            col_email = next((i for i, x in enumerate(entete) if x in EN_TETES), 0)
+            col_statut = next((i for i, x in enumerate(entete) if x in COLONNES_STATUT and i != col_email), None)
+            col_categorie = next((i for i, x in enumerate(entete) if x in COLONNES_CATEGORIE and i != col_email), None)
+            nom_colonne = lignes[debut][col_email].strip()[:200] if col_email < len(lignes[debut]) else None
             debut += 1
+
+    def cellule(rang_ligne: list[str], i: int | None) -> str:
+        return rang_ligne[i].strip() if i is not None and i < len(rang_ligne) else ""
 
     total = vides = invalides = doublons = 0
     vus: dict[str, int] = {}            # hash → index dans `destinataires`
@@ -190,7 +205,7 @@ def analyser(donnees: bytes, en_tete: bool | None = None) -> dict:
     for i in range(debut, len(lignes)):
         rang = i + 1                    # numéro de ligne physique, 1 = première
         total += 1
-        brut = lignes[i][0] if lignes[i] else ""
+        brut = cellule(lignes[i], col_email) if lignes[i] else ""
         if not brut.strip():
             vides += 1
             statut = "empty"
@@ -205,7 +220,9 @@ def analyser(donnees: bytes, en_tete: bool | None = None) -> dict:
                 else:
                     vus[h] = len(destinataires)
                     destinataires.append({"ligne": rang, "email": email, "hash": h,
-                                          "statut": "imported"})
+                                          "statut": "imported",
+                                          "verdict": (cellule(lignes[i], col_statut)[:60],
+                                                      cellule(lignes[i], col_categorie)[:60])})
                     statut = "imported"
             else:
                 invalides += 1
@@ -239,6 +256,7 @@ def analyser(donnees: bytes, en_tete: bool | None = None) -> dict:
         "en_tete_certain": certain if not force else True,
         "en_tete_motif": motif,
         "nom_colonne": nom_colonne,
+        "colonnes_verdict": {"email": col_email, "statut": col_statut, "categorie": col_categorie},
         "compteurs": {"lignes_brutes": total, "vides": vides, "syntaxe_invalide": invalides,
                       "uniques": uniques, "doublons": doublons,
                       "extraites": total - vides},
@@ -290,6 +308,9 @@ def executer(job: dict) -> dict:
     nom = (p.get("original_filename") or "cible.csv")[:255]
     en_tete = p.get("en_tete")
     acteur = p.get("acteur") or "inconnu"
+    # Fichier déjà vérifié par Mailnjoy : les verdicts du fichier remplaceront l'appel
+    # (jobs/validation.py), aucun crédit ne sera consommé.
+    fichier_verifie = bool(p.get("validation_fichier"))
     if not campaign_id or not cle:
         raise ErreurDefinitive("charge utile incomplète : campaign_id et storage_key requis")
     if en_tete is not None and not isinstance(en_tete, bool):
@@ -333,6 +354,10 @@ def executer(job: dict) -> dict:
     rapport["suppressions"] = dict(Counter(supprimes.values()))
     rapport["public"] = public
     rapport["hors_cible"] = len(hors_cible)
+    if fichier_verifie:
+        avec = sum(1 for d in valides if any(d.get("verdict") or ()))
+        rapport["validation_fichier"] = {"colonnes": a["colonnes_verdict"], "avec_verdict": avec,
+                                         "sans_verdict": len(valides) - avec}
 
     with pg.connexion() as cur:
         cur.execute("""SELECT status, target_version_id, subject, html_storage_key
@@ -350,7 +375,8 @@ def executer(job: dict) -> dict:
             SELECT id, version FROM campaign_target_versions
              WHERE id = %(v)s AND file_hash = %(h)s AND header_detected = %(e)s
                AND frozen_at IS NULL
-        """, {"v": camp["target_version_id"], "h": empreinte, "e": a["en_tete"]})
+               AND (analysis_report ? 'validation_fichier') = %(vf)s
+        """, {"v": camp["target_version_id"], "h": empreinte, "e": a["en_tete"], "vf": fichier_verifie})
         existante = cur.fetchone()
         if existante:
             return {"target_version_id": str(existante["id"]),
@@ -400,8 +426,12 @@ def executer(job: dict) -> dict:
                               "imported", "pending", None,
                               "excluded", "hors_cible_b2c", None))
             else:
+                # Verdict du fichier gardé BRUT (préfixe « fichier: ») jusqu'à la validation,
+                # qui le traduit en décision au lieu d'appeler Mailnjoy.
+                v = d.get("verdict") or ("", "")
+                brut_fichier = (f"fichier:{v[0]}/{v[1]}" if any(v) else "fichier:nettoye") if fichier_verifie else None
                 rangs.append((tv_id, campaign_id, d["email"], d["hash"], d["ligne"],
-                              "imported", "pending", None, "pending", None, None))
+                              "imported", "pending", brut_fichier, "pending", None, None))
         psycopg2.extras.execute_values(cur, """
             INSERT INTO recipients
                 (target_version_id, campaign_id, email_normalized, email_hash,

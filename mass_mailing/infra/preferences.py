@@ -87,7 +87,7 @@ def page(t: str, emetteur: str | None) -> str:
 <div class="marque">✉ Cheffer</div>
 <h1>Vos préférences email</h1>
 <p>Cet email vous a été envoyé{qui} grâce à Cheffer, une technologie d’emailing. Vous pouvez choisir d’en recevoir moins, de faire une pause ou de ne plus rien recevoir.</p>
-<form method="post" action="?t={_h.escape(t)}" autocomplete="off">
+<form method="post" action="?t={_h.escape(t)}{desinscription.param_espace()}" autocomplete="off">
 <input type="hidden" name="t" value="{_h.escape(t)}"><input type="hidden" name="emis" value="{emis}">
 <input type="hidden" name="sig" value="{sig}"><input type="hidden" name="geste" id="geste" value="">
 <div class="hp" aria-hidden="true"><label>Site web <input type="text" name="site_web" tabindex="-1" autocomplete="off"></label></div>

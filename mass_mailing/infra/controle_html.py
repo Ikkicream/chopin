@@ -57,6 +57,33 @@ PREFIXES_TROMPEURS = ("re:", "tr:", "fw:", "fwd:", "réf:")
 # Proposée pré-remplie, jamais enregistrée sans validation.
 ADRESSE_PROPOSEE = "1 rue du Débarcadère, 92700 Colombes, France"
 
+# ── Apprentissage (jobs/apprentissage.py, 13/10/2026 → 13/01/2027) ───────────
+# Poids appris par problème et expressions repérées comme associées à plus de rebonds,
+# plaintes et désinscriptions. Lus en cache (5 min) ; sans table ou sans données, les
+# poids par défaut s'appliquent — l'analyse ne dépend jamais de l'agent pour fonctionner.
+_APPRIS: dict = {"t": 0.0, "poids": {}, "mots": []}
+
+
+def oublier_apprentissage() -> None:
+    _APPRIS["t"] = 0.0
+
+
+def _appris() -> dict:
+    import time as _t
+    if _t.time() - _APPRIS["t"] > 300:
+        try:
+            from . import pg
+            with pg.espace(pg.SCHEMA):
+                poids = {r["cle"]: float(r["poids"]) for r in pg.lignes("SELECT cle, poids FROM apprentissage_regles")}
+                mots = [r["expression"] for r in pg.lignes(
+                    "SELECT expression FROM apprentissage_mots WHERE statut = 'a_surveiller' ORDER BY negatif DESC LIMIT 200")]
+            _APPRIS.update(poids=poids, mots=mots)
+        except Exception:  # noqa: BLE001 — tables absentes : poids par défaut
+            _APPRIS.update(poids={}, mots=[])
+        _APPRIS["t"] = _t.time()
+    return _APPRIS
+
+
 # Équivalents plus sûrs pour les filtres. Proposés case par case, jamais imposés.
 REMPLACEMENTS = {
     "100% gratuit": "offert", "gratuit": "offert", "sans engagement": "résiliable à tout moment",
@@ -167,7 +194,59 @@ def corriger(html: str, action: str, params: dict) -> tuple[str, dict]:
         info["retires"] = len([b for b in blocs if b["index"] not in garder])
         if preheader:
             info["preheader"] = preheader
+    elif action == "variables":
+        # {"{{Cabinet}}": "votre cabinet", …} : chaque balise remplacée partout (texte et attributs).
+        n = 0
+        for balise, par in (params.get("remplacements") or {}).items():
+            if not re.fullmatch(r"\{\{[^{}]{1,60}\}\}", balise or ""):
+                continue
+            motif = re.compile(r"\{\{\s*" + re.escape(balise[2:-2].strip()) + r"\s*\}\}")
+            html, k = motif.subn(lambda _m: _html.escape(par or "", quote=False), html)
+            n += k
+        # Un « Bonjour , » laissé par un prénom retiré se recolle proprement.
+        html = re.sub(r"(Bonjour|Hello|Salut|Cher|Chère)\s+,", r"\1,", html)
+        info["remplacements"] = n
     return html, info
+
+
+# ── Variables {{…}} (13/10/2026) ─────────────────────────────────────────────
+# Proposition par nom de variable : texte neutre qui garde la phrase lisible. Le client
+# choisit, la machine ne remplace jamais sans lui.
+PROPOSITIONS_VARIABLES = [
+    (r"pr[ée]nom|first.?name", ""),
+    (r"^nom$|last.?name|surname", ""),
+    (r"cabinet", "votre cabinet"),
+    (r"soci[ée]t[ée]|entreprise|company|organisation|structure", "votre entreprise"),
+    (r"agence", "votre agence"),
+    (r"ville|city", "votre ville"),
+    (r"syndic|copro", "votre copropriété"),
+    (r"email|mail|courriel", "vous"),
+]
+
+
+def proposition_variable(nom: str) -> str:
+    n = "".join(c for c in __import__("unicodedata").normalize("NFD", nom.strip().lower())
+                if __import__("unicodedata").category(c) != "Mn")
+    for motif, par in PROPOSITIONS_VARIABLES:
+        if re.search(motif, n):
+            return par
+    return ""
+
+
+def variables_du_html(h: str) -> list[dict]:
+    """Chaque balise {{…}} distincte, avec le passage où elle apparaît et une proposition."""
+    texte = _html.unescape(re.sub(r"<[^>]+>", " ", h))
+    out, vues = [], set()
+    for m in re.finditer(r"\{\{\s*([^{}]{1,60}?)\s*\}\}", h):
+        balise = "{{" + m.group(1) + "}}"
+        if balise in vues:
+            continue
+        vues.add(balise)
+        i = texte.find(m.group(0)) if m.group(0) in texte else texte.find(balise)
+        contexte = re.sub(r"\s+", " ", texte[max(0, i - 90): i + len(balise) + 40]).strip() if i >= 0 else ""
+        out.append({"balise": balise, "nom": m.group(1), "proposition": proposition_variable(m.group(1)),
+                    "contexte": contexte, "occurrences": len(re.findall(r"\{\{\s*" + re.escape(m.group(1)) + r"\s*\}\}", h))})
+    return out
 
 
 class _Analyseur(HTMLParser):
@@ -274,13 +353,21 @@ def _domaine(u: str) -> str:
 
 def analyser(html: str, *, objet: str = "", preheader: str = "", expediteur: dict | None = None,
              url_miroir: str | None = None, tester_liens: bool = True,
-             rappel: dict | None = None) -> dict:
+             rappel: dict | None = None, ligne_entete: bool = True) -> dict:
     problemes: list[dict] = []
     corrections: list[str] = []
     brut = html or ""
     if not brut.strip():
         _pb(problemes, "bloquant", "Structure", "Le fichier est vide.")
         return {"score": 0, "problemes": problemes, "corrections": [], "liens": [], "html_corrige": ""}
+
+    # Réparation AVANT le contrôle de structure (13/10/2026) : sinon l'alerte « balise orpheline
+    # /body » s'affichait pour un défaut que la même analyse venait de corriger (cause : l'éditeur
+    # visuel, qui écrivait ses styles après </body> — corrigé à la source).
+    from . import images as _images_avant
+    brut, _repare_avant = _images_avant.reparer_corps(brut)
+    if _repare_avant:
+        corrections.append("Structure réparée : un seul </body> (doublon laissé par une édition précédente).")
 
     a = _Analyseur()
     try:
@@ -375,26 +462,44 @@ def analyser(html: str, *, objet: str = "", preheader: str = "", expediteur: dic
         return m.group(0)
     h = re.sub(r"(?is)(<a\b[^>]*>)(.*?)</a\s*>", _unsub, h)
     if nb_unsub:
-        corrections.append(f"{nb_unsub} lien(s) de désinscription marqué(s) data-url-type=\"unsub\" : Sweego les compte comme désinscriptions, pas comme clics.")
+        corrections.append(f"{nb_unsub} lien(s) de désinscription redirigé(s) vers la désinscription personnelle : comptés comme désinscriptions, pas comme clics.")
 
     # En-tête harmonisé (script de vérification, 2026-09-26) : un seul pré-en-tête caché,
     # une seule ligne « pré-en-tête | Voir la version en ligne » — celle de la newsletter
     # réécrite si elle existe.
+    # Images intégrées en base64 → hébergées par Mass Email ; un seul </body> (13/10/2026).
+    from . import images as _images
+    h, n_img = _images.heberger(h)
+    if n_img:
+        corrections.append(f"{n_img} image(s) intégrée(s) hébergée(s) sur mail.cheffer.email (Outlook les bloquait).")
+    h, repare = _images.reparer_corps(h)
+    if repare:
+        corrections.append("Structure réparée : un seul </body>.")
     from .harmonisation import harmoniser
-    h, notes = harmoniser(h, preheader=preheader, url_miroir=url_miroir or "")
+    h, notes = harmoniser(h, preheader=preheader, url_miroir=url_miroir or "", ligne_entete=ligne_entete)
     if notes:
         corrections.append("En-tête harmonisé : " + " ; ".join(notes) + ".")
 
     # ── Conformité ───────────────────────────────────────────────────────────
     exp = expediteur or {}
+    # Service d'envoi de l'espace (SaaS, 13/10) : Sweego en interne, Resend/SES chez un client.
+    # Les textes le nomment, et l'adresse proposée est celle du CLIENT, jamais celle de LCR.
+    from . import fournisseurs
+    try:
+        nom_f, fiche = fournisseurs.libelle(), (fournisseurs.client_courant() or {})
+    except Exception:  # noqa: BLE001
+        nom_f, fiche = "le fournisseur d'envoi", {}
+    sweego_ici = nom_f == "Sweego"
+    adresse_proposee = fiche.get("adresse_postale") or ("" if fiche else ADRESSE_PROPOSEE)
     _pb(problemes, "info", "Conformité",
         "Pied de message ajouté à chaque envoi : identité de l'expéditeur, raison de la réception et lien de désinscription personnel.",
-        "Obligatoire en prospection électronique (CNIL / art. L34-5 CPCE). Sweego ajoute aussi l'en-tête List-Unsubscribe.")
+        "Obligatoire en prospection électronique (CNIL / art. L34-5 CPCE). En-têtes List-Unsubscribe et "
+        "List-Unsubscribe-Post (désinscription en un clic) posés sur chaque mail" + (" par Sweego." if sweego_ici else f", envoi par {nom_f}."))
     if not (exp.get("adresse_postale") or "").strip():
         _pb(problemes, "avertissement", "Conformité", "Adresse postale de l'expéditeur absente du pied de message.",
             "Recommandée (et exigée par la loi américaine CAN-SPAM).",
-            action={"type": "adresse", "proposition": ADRESSE_PROPOSEE,
-                    "raison_sociale": exp.get("raison_sociale") or exp.get("from_name") or ""})
+            action={"type": "adresse", "proposition": adresse_proposee,
+                    "raison_sociale": exp.get("raison_sociale") or fiche.get("raison_sociale") or exp.get("from_name") or ""})
     if not preheader:
         _pb(problemes, "info", "Délivrabilité", "Pas de pré-en-tête.",
             "Sans lui, les messageries affichent le début du texte (souvent « Voir la version en ligne »).")
@@ -402,7 +507,7 @@ def analyser(html: str, *, objet: str = "", preheader: str = "", expediteur: dic
     # ── Taille ───────────────────────────────────────────────────────────────
     taille = len(h.encode("utf-8"))
     if taille > LIMITE_SWEEGO:
-        _pb(problemes, "bloquant", "Structure", f"Message de {taille / 1048576:.1f} Mo : au-delà de la limite Sweego (20 Mo).")
+        _pb(problemes, "bloquant", "Structure", f"Message de {taille / 1048576:.1f} Mo : au-delà de la limite d'envoi (20 Mo).")
     elif taille > LIMITE_GMAIL:
         _pb(problemes, "avertissement", "Compatibilité", f"Message de {taille // 1024} Ko : Gmail le coupera (au-delà de ~102 Ko).",
             "Le bas du message, avec le lien de désinscription, deviendrait invisible. Allégez le HTML (styles, commentaires, images en base64).")
@@ -420,13 +525,19 @@ def analyser(html: str, *, objet: str = "", preheader: str = "", expediteur: dic
         _pb(problemes, "avertissement", "Compatibilité", f"{len(css_ko)} feuille(s) de style externe(s) introuvable(s) : ignorée(s) par Gmail et Outlook.",
             "Impossible de la télécharger pour l'intégrer : " + ", ".join(css_ko[:3]))
     if a.style_bloc:
-        _pb(problemes, "info", "Compatibilité", "Styles dans un bloc <style> : ils seront passés en ligne par Sweego à l'envoi (option force_inline_style).")
+        _pb(problemes, "info", "Compatibilité",
+            "Styles dans un bloc <style> : ils seront passés en ligne par Sweego à l'envoi (option force_inline_style)." if sweego_ici
+            else f"Styles dans un bloc <style> : envoyés tels quels par {nom_f} (Gmail, Apple Mail et Outlook récents les lisent ; les très anciens Outlook peuvent les ignorer).")
     if re.search(r"(?i)src=[\"']data:image", h):
         _pb(problemes, "avertissement", "Images", "Images intégrées en base64 : alourdissent le message et sont bloquées par Outlook.",
             "Hébergez les images et utilisez une URL https.")
     if "{{" in h:
+        # Mass Email ne connaît que l'adresse du destinataire : une variable partirait telle quelle.
+        # Camille, 13/10 : « quand tu vois des balises {{Cabinet}}, avertis et propose le remplacement ».
+        variables = variables_du_html(h)
         _pb(problemes, "bloquant", "Structure", "Variables {{…}} présentes : elles partiraient telles quelles.",
-            ", ".join(sorted(set(re.findall(r"\{\{[^}]*\}\}", h)))[:5]))
+            ", ".join(v["balise"] for v in variables[:5]),
+            action={"type": "variables", "variables": variables})
 
     # ── Images ───────────────────────────────────────────────────────────────
     imgs = [i for i in a.images if i["src"]]
@@ -497,7 +608,7 @@ def analyser(html: str, *, objet: str = "", preheader: str = "", expediteur: dic
                        and not (url_miroir and l["href"] == url_miroir)})
     if tester_liens and a_tester:
         with ThreadPoolExecutor(8) as ex:
-            etat_liens = list(ex.map(verifier_lien, a_tester[:60]))
+            etat_liens = list(ex.map(verifier_lien, a_tester[:60]))   # HTTP seulement, aucune écriture en base
         morts = [x for x in etat_liens if not x["ok"] and x.get("code") in (404, 410)
                  or (not x["ok"] and x.get("erreur") in ("ConnectionError",))]
         douteux = [x for x in etat_liens if not x["ok"] and x not in morts]
@@ -530,6 +641,14 @@ def analyser(html: str, *, objet: str = "", preheader: str = "", expediteur: dic
     elif trouves:
         _pb(problemes, "info", "Anti-spam", "Expression(s) à surveiller.", ", ".join(trouves),
             action={"type": "mots_spam", "remplacements": rempl} if rempl else None)
+    appris = _appris()
+    corpus_norm = "".join(c for c in __import__("unicodedata").normalize("NFD", corpus)
+                          if __import__("unicodedata").category(c) != "Mn")
+    repere = [m for m in appris["mots"] if re.search(r"\b" + re.escape(m) + r"\b", corpus_norm)][:10]
+    if repere:
+        _pb(problemes, "info", "Apprentissage",
+            "Expression(s) associée(s) à plus de rebonds, plaintes ou désinscriptions dans les campagnes passées.",
+            ", ".join(repere))
     mots = re.findall(r"\b[^\W\d_]{4,}\b", texte)
     if mots and sum(m.isupper() for m in mots) / len(mots) > 0.15:
         _pb(problemes, "avertissement", "Anti-spam", "Beaucoup de mots en MAJUSCULES dans le texte.")
@@ -542,7 +661,13 @@ def analyser(html: str, *, objet: str = "", preheader: str = "", expediteur: dic
             action={"type": "texte_cache", "blocs": caches})
 
     poids = {"bloquant": 25, "avertissement": 7, "info": 0}
-    score = max(0, 100 - sum(poids[p["niveau"]] for p in problemes))
+    # Poids appris par l'agent quand il en a (sinon ceux par défaut) ; même clé que l'agent.
+    appris_poids = _appris()["poids"]
+
+    def _poids(p):
+        cle = f"{p.get('categorie', '?')}:{re.sub(r'[0-9]+([.,][0-9]+)?', 'N', p.get('message') or '')[:80]}"
+        return appris_poids.get(cle, poids[p["niveau"]])
+    score = max(0, round(100 - sum(_poids(p) for p in problemes)))
     ordre = {"bloquant": 0, "avertissement": 1, "info": 2}
     problemes.sort(key=lambda p: ordre[p["niveau"]])
     return {"score": score, "problemes": problemes, "corrections": corrections, "liens": etat_liens,

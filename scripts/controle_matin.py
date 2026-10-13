@@ -5,7 +5,7 @@ Lecture seule. Envoie un rapport Telegram (canal d'alerte habituel) :
   1. campagnes programmées / en cours : envois du jour, erreur éventuelle ;
   2. Mozart : passages du jour par scénario actif ;
   3. collecte (jusqu'au SCRAPING_JUSQU_AU inclus) : contacts ajoutés depuis 24 h par source,
-     erreurs de verrou contacts.duckdb depuis le dernier contrôle, crédits Basile / Serper.
+     erreurs de verrou contacts.duckdb depuis le dernier contrôle, crédits Serper.
 
 Usage : python3 scripts/controle_matin.py [--dry]   (--dry : affiche sans envoyer)
 """
@@ -93,11 +93,6 @@ def collecte() -> tuple[list[str], bool]:
         lignes.append(f"Leads perdus sur verrou contacts.duckdb depuis le dernier contrôle : {nouv}")
         alerte |= nouv > 0
         etat["erreurs_verrou"] = nb
-    try:
-        import basile_quota
-        lignes.append(f"Basile restant : {basile_quota.restant():,}".replace(",", " "))
-    except Exception as e:
-        lignes.append(f"Basile : illisible ({type(e).__name__})")
     try:
         s = json.loads((BASE / "memory/seo/serper-balance.json").read_text())
         lignes.append(f"Serper : {s.get('balance'):,} crédits".replace(",", " "))

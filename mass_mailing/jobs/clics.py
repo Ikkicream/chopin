@@ -67,7 +67,7 @@ CHEMIN_PIEGE = "/api/public/mass-mailing/p"
 
 
 def url_piege(recipient_id: int) -> str:
-    return f"{desinscription.BASE_PUBLIQUE}{CHEMIN_PIEGE}?t={desinscription.jeton(recipient_id)}"
+    return f"{desinscription.BASE_PUBLIQUE}{CHEMIN_PIEGE}?t={desinscription.jeton(recipient_id)}{desinscription.param_espace()}"
 
 
 BADGE_TEXTE = "Email envoyé par la technologie Cheffer"

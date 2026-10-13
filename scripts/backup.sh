@@ -68,10 +68,10 @@ if [ -f "$GENESIS_DIR/.env" ]; then
 fi
 python3 "$GENESIS_DIR/scripts/generate_changelog.py" "$BACKUP_DIR/$LOG_NAME" 2>&1 || echo "[WARN] changelog generation failed"
 
-# === 4. Rotation — garder les 3 derniers ZIPs et 3 derniers LOGs ===
+# === 4. Rotation — garder les 2 derniers ZIPs et 2 derniers LOGs (Camille, 13/10/2026) ===
 cd "$BACKUP_DIR"
-ls -t genesis-*.zip 2>/dev/null | tail -n +4 | xargs rm -f 2>/dev/null
-ls -t genesis-*.log 2>/dev/null | tail -n +4 | xargs rm -f 2>/dev/null
+ls -t genesis-*.zip 2>/dev/null | tail -n +3 | xargs rm -f 2>/dev/null
+ls -t genesis-*.log 2>/dev/null | tail -n +3 | xargs rm -f 2>/dev/null
 
 # === BACKUP_V2_2026-05-22 : check fichiers critiques pool + master key ===
 # NB : on est dans $BACKUP_DIR ici (cd plus haut) → on utilise des chemins absolus.

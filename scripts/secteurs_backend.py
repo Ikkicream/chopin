@@ -6,8 +6,8 @@ Ce classement n'est pas décoratif : il PILOTE réellement deux choses.
   1. **L'ordre de la file de scraping** (`autoscrape_targets`). Les cibles d'un secteur
      prioritaire passent avant celles d'un secondaire ; un secteur interdit ne produit
      aucune cible et ses cibles existantes sont retirées de la file.
-  2. **Le ciblage Basile.** Chaque secteur porte ses codes NAF ; `basile_backend` refuse
-     désormais de collecter un secteur interdit, même appelé directement.
+  2. **Les codes NAF** de chaque secteur (référence ; Basile, qui les utilisait, a été
+     retiré le 13/10).
 
 Pourquoi trois rangs et pas un simple ordre : « interdit » n'est pas « dernier ». Un
 concurrent qui revend du SMS ou un cabinet soumis au démarchage réglementé ne doit jamais
@@ -34,6 +34,32 @@ RANGS = ("prioritaire", "secondaire", "interdit")
 # production (repris de `basile_backend.SECTOR_NAF`, testés le 2026-06-17) de ceux ajoutés
 # depuis le catalogue officiel sans avoir encore rapporté un seul contact. Un secteur sans
 # NAF reste collectable par Serper : il n'est pas invalide, il est juste hors de Basile.
+# Mappings NAF confirmés en production (2026-06-17), repris de l'ancien
+# `basile_backend.SECTOR_NAF` lors du retrait de Basile (13/10).
+NAF_CONFIRMES: dict[str, list[str]] = {
+    "restaurant":       ["56.10A", "56.10C", "56.30Z"],
+    "boulanger":        ["10.71C", "47.24Z"],
+    "coiffeur":         ["96.02A", "96.02B"],
+    "garagiste":        ["45.20A", "45.20B"],
+    "immobilier":       ["68.31Z"],
+    "artisan":          ["41.20A", "43.11Z", "43.12A", "43.13Z", "43.21A", "43.21B",
+                         "43.22A", "43.22B", "43.31Z", "43.32A", "43.32B", "43.32C",
+                         "43.33Z", "43.34Z", "43.39Z", "43.91A", "43.91B",
+                         "43.99A", "43.99B"],
+    "retail":           ["47.11A", "47.11B", "47.11C", "47.11D", "47.11E", "47.11F",
+                         "47.19A", "47.19B", "47.21Z", "47.22Z", "47.23Z", "47.29Z"],
+    "fleuriste":        ["47.76Z"],
+    "plombier":         ["43.22A", "43.22B"],
+    "electricien":      ["43.21A", "43.21B"],
+    "menuisier":        ["43.32A", "43.32B", "43.32C"],
+    "avocat":           ["69.10Z"],
+    "comptable":        ["69.20Z"],
+    "agence-marketing": ["73.11Z"],
+    "agence-web":       ["62.01Z", "73.11Z"],
+    "consultant":       ["70.22Z"],
+}
+
+
 CATALOGUE: dict[str, dict] = {
     "immobilier":        {"label": "Immobilier",              "famille": "base client locale"},
     "restaurant":        {"label": "Restauration",            "famille": "base client locale"},
@@ -127,11 +153,7 @@ def _pool():
 def _naf(code: str) -> tuple[list[str], bool]:
     """(codes NAF, confirmés en production ?) pour un secteur."""
     fiche = CATALOGUE.get(code) or {}
-    try:
-        import basile_backend as bb
-        confirmes = bb.SECTOR_NAF.get(code)
-    except Exception:  # noqa: BLE001 — Basile absent ne doit pas casser la page
-        confirmes = None
+    confirmes = NAF_CONFIRMES.get(code)
     if confirmes:
         return list(confirmes), True
     return list(fiche.get("naf") or []), bool(fiche.get("naf_verifie"))

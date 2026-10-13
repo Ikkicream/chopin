@@ -65,12 +65,18 @@ def nettoyer_html(html_str: str) -> str:
 def html_vers_texte(html_str: str) -> str:
     """Version texte de secours. Une campagne marketing sans partie texte est un
     signal négatif pour les filtres anti-spam."""
-    t = re.sub(r"(?is)<(script|style).*?</\1>", " ", html_str or "")
+    t = re.sub(r"(?is)<!--.*?-->", " ", html_str or "")          # commentaires, dont <!--[if mso]> (« 96 »)
+    t = re.sub(r"(?is)<head\b.*?</head>", " ", t)                 # <title>, <meta>, <style> de l'en-tête
+    t = re.sub(r"(?is)<(script|style|title)\b.*?</\1>", " ", t)
     t = re.sub(r"(?i)<br\s*/?>", "\n", t)
+    t = re.sub(r"(?i)</(div|tr|h[1-6]|li|table)\s*>", "\n", t)
     t = re.sub(r"(?i)</p\s*>", "\n\n", t)
     t = re.sub(r"<[^>]+>", " ", t)
     t = _html.unescape(t)
+    # Caractères de remplissage du pré-en-tête (invisibles à l'écran, bruit dans la version texte).
+    t = re.sub(r"[\u034f\u00ad\u200b-\u200f\u2007\u2060\ufeff]", "", t).replace("\xa0", " ")
     t = re.sub(r"[ \t\r\f\v]+", " ", t)
+    t = "\n".join(l.strip() for l in t.split("\n"))
     return re.sub(r"\n{3,}", "\n\n", t).strip()
 
 

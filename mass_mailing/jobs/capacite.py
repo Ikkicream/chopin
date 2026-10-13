@@ -150,7 +150,72 @@ def analyser_evenement(event_type: str, p: dict) -> dict | None:
 
 # ── Base : ingestion ──────────────────────────────────────────────────────────
 
+# ── Espaces clients : événements Resend (13/10/2026) ─────────────────────────
+# Même apprentissage par file (IP + identité + flux + messagerie) que pour Sweego. Resend envoie
+# depuis des IP partagées qu'il ne dévoile pas : l'« IP » de la file est le fournisseur lui-même.
+# Correspondance : delivered → accepté ; delivery_delayed → différé (4xx) ; bounced Temporary →
+# différé ; bounced Permanent → rebond définitif (motif classé par le même dictionnaire).
+EVENEMENTS_RESEND = ("email.delivered", "email.delivery_delayed", "email.bounced")
+
+
+def analyser_evenement_resend(event_type: str, p: dict, event_id: str) -> dict | None:
+    """Une réponse SMTP normalisée à partir d'un événement Resend (fonction PURE)."""
+    if event_type not in EVENEMENTS_RESEND:
+        return None
+    d = p.get("data") or {}
+    dest = str((d.get("to") or [""])[0] or "").lower()
+    frm = str(d.get("from") or "")
+    m = re.search(r"<([^>]+)>", frm)
+    identite = ((m.group(1) if m else frm).rsplit("@", 1)[-1] or "inconnu").lower()
+    b = d.get("bounce") or {}
+    texte = " ".join(str(x) for x in (b.get("type"), b.get("subType"), b.get("message")) if x)
+    if event_type == "email.delivered":
+        etat, code = "accepted", 250
+    elif event_type == "email.delivery_delayed" or (b.get("type") or "").lower() == "temporary":
+        etat, code = "deferred", 451
+        texte = texte or "delivery delayed (temporarily deferred)"
+    else:
+        etat, code = "hard_bounce", 550
+    c, etendu = _codes(texte, None)
+    return {"event_id": event_id, "at": d.get("created_at") or p.get("created_at"), "sending_ip": "resend",
+            "identite": identite, "flux": "market", "domaine_dest": dest.rsplit("@", 1)[-1] if "@" in dest else "",
+            "mx": None, "zone_sweego": None, "etat": etat, "code": c or code, "code_etendu": etendu,
+            "categorie": classer_reponse(etat, c or code, texte), "reponse": texte[:400]}
+
+
+def _ingerer_resend(limite: int) -> int:
+    dernier = pg.valeur("SELECT COALESCE(max(webhook_id), 0) FROM smtp_reponses") or 0
+    n = 0
+    for e in pg.lignes("""SELECT id, event_type, external_id, campaign_id, email_hash, raw_payload, received_at FROM webhook_events
+                           WHERE id > %(d)s AND provider = 'resend' AND event_type = ANY(%(t)s) ORDER BY id LIMIT %(l)s""",
+                       {"d": dernier, "t": list(EVENEMENTS_RESEND), "l": limite}):
+        r = analyser_evenement_resend(e["event_type"], e["raw_payload"] or {}, e["external_id"] or f"w{e['id']}")
+        tags = ((e["raw_payload"] or {}).get("data") or {}).get("tags") or {}
+        camp = (tags.get("campaign") if isinstance(tags, dict) else "") or ""
+        # Ni les adresses de simulation du fournisseur, ni les auto-tests, ni les BAT : ce ne sont
+        # pas de vrais destinataires (13/10 : un faux rebond avait mis une file en pause).
+        if not r or r["domaine_dest"].endswith("resend.dev") or camp.startswith(("mm-autotest", "mm-bat", "mm-preflight")):
+            continue
+        r["groupe"] = groupe_de(r["domaine_dest"])
+        n += pg.ecrire("""INSERT INTO smtp_reponses (event_id, webhook_id, at, campaign_id, email_hash, sending_ip, identite,
+                                flux, groupe, domaine_dest, mx, zone_sweego, etat, code, code_etendu, categorie, reponse)
+                          VALUES (%(ev)s, %(w)s, %(at)s, %(c)s, %(h)s, %(ip)s, %(id)s, %(fx)s, %(g)s, %(dd)s, NULL, NULL,
+                                  %(et)s, %(co)s, %(ce)s, %(ca)s, %(re)s)
+                          ON CONFLICT (event_id) DO NOTHING""",
+                       {"ev": r["event_id"], "w": e["id"], "at": r["at"] or e["received_at"], "c": e["campaign_id"],
+                        "h": e["email_hash"], "ip": r["sending_ip"], "id": r["identite"], "fx": r["flux"], "g": r["groupe"],
+                        "dd": r["domaine_dest"], "et": r["etat"], "co": r["code"], "ce": r["code_etendu"],
+                        "ca": r["categorie"], "re": r["reponse"]}) or 0
+    return n
+
+
+def _client() -> bool:
+    return pg.schema_courant() != pg.SCHEMA
+
+
 def ingerer(limite: int = 5000) -> int:
+    if _client():
+        return _ingerer_resend(limite)
     dernier = pg.valeur("SELECT COALESCE(max(webhook_id), 0) FROM smtp_reponses") or 0
     evts = pg.lignes("""SELECT id, event_type, campaign_id, email_hash, raw_payload, received_at FROM webhook_events
                          WHERE id > %(d)s AND replace(event_type, '-', '_') IN ('delivered', 'soft_bounce', 'hard_bounce')
@@ -245,6 +310,14 @@ def _metriques(f: dict, depuis: datetime) -> dict:
                        AND groupe = %(g)s AND at > %(d)s""",
                  {"ip": f["sending_ip"], "id": f["identite"], "fx": f["flux"], "g": f["groupe"], "d": depuis})
     m = {k: int(v or 0) for k, v in r.items()}
+    if _client():
+        # Resend : plaintes = destinataires distincts des événements email.complained de cette identité.
+        m["plaintes"] = int(pg.valeur("""SELECT count(DISTINCT lower(w.raw_payload->'data'->'to'->>0)) FROM webhook_events w
+                                          WHERE w.provider = 'resend' AND w.event_type = 'email.complained' AND w.received_at > %(d)s
+                                            AND lower(w.raw_payload->'data'->>'from') LIKE %(id)s
+                                            AND split_part(lower(w.raw_payload->'data'->'to'->>0), '@', 2) = ANY(%(doms)s)""",
+                                      {"d": depuis, "id": f"%@{f['identite']}%", "doms": _domaines_du_groupe(f)}) or 0)
+        return m
     # Plaintes = DESTINATAIRES distincts : Sweego renvoie la même plainte toutes les 15 min avec un
     # nouvel event_id (28/09 : 1 plainte comptée 7 fois).
     m["plaintes"] = int(pg.valeur("""SELECT count(DISTINCT lower(w.raw_payload->>'recipient')) FROM webhook_events w
@@ -372,4 +445,7 @@ def corriger_suppressions() -> int:
 
 def tourner() -> dict:
     ing = ingerer()
+    if _client():
+        # Les corrections de liste noire à partir des journaux Sweego ne concernent pas un client.
+        return {"ingeres": ing, "files": evaluer()}
     return {"ingeres": ing, "suppressions_corrigees": corriger_suppressions(), "files": evaluer()}

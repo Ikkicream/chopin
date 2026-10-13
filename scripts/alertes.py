@@ -8,7 +8,7 @@ problème — puis une seconde fois, pour dire qu'il est réglé.
 Trois familles de contrôles :
   1. **Tâches planifiées** : chacune a un âge maximal. Passé ce délai, elle n'a pas tourné.
   2. **Services** : les trois process qui doivent être en ligne.
-  3. **Collecte** : un scrape bloqué (Serper/Basile refusés) ne se voit pas dans les logs.
+  3. **Collecte** : un scrape bloqué (Serper refusé) ne se voit pas dans les logs.
 
 Anti-spam, la partie qui fait qu'on continue à lire les alertes : on ne notifie qu'au
 CHANGEMENT d'état. Un problème qui dure ne sonne qu'une fois — puis un rappel par jour,
@@ -223,40 +223,7 @@ def diagnostic() -> dict:
         if live.get("blocked"):
             problemes["scrape:bloque"] = (
                 f"🕷 *Collecte bloquée* : {live.get('message') or 'fournisseur en refus'}.")
-        # `blocked` ne se lève que si les DEUX sources sont muettes. Une seule qui tombe
-        # ne produit AUCUN signal : le 2026-08-28, Basile a épuisé son quota mensuel à
-        # 3 h 38 et quinze passes ont fini « done » avec zéro contact, en silence, jusqu'à
-        # brûler les trente créneaux de cibles du jour. La journée s'est arrêtée à 207
-        # contacts pour un plancher de 500, et seul le plancher a fini par le dire — douze
-        # heures trop tard, et sans nommer la cause.
-        fb = live.get("fournisseur_bloque") or {}
-        # Personne n'efface ce drapeau : il vit dans le statut du dernier run. Si la
-        # collecte s'arrête — file épuisée, scraper coupé, veilleur qui relit puis réécrit
-        # le statut — il gèlerait là et l'alerte se répéterait indéfiniment, y compris
-        # après le 1er du mois quand le quota est revenu. Un blocage VIVANT est réécrit à
-        # chaque passe : passé six heures sans nouvelle, c'est un fossile, pas une panne.
-        age_h = _age_heures(fb.get("quand")) if fb else None
-        if fb and age_h is not None and age_h <= 6:
-            source = (fb.get("source") or "fournisseur").capitalize()
-            http = fb.get("http")
-            if http == 402:
-                precision = " — quota mensuel épuisé"
-                suite = ("Le quota Basile se remet à zéro le 1er du mois (UTC) ; "
-                         "d'ici là, seule l'autre source collecte.")
-            elif http == 403:
-                # 403 = abonnement ou clé refusés (cf. `basile_backend._req`). Attendre le
-                # 1er du mois ne répare rien : promettre un reset envoie sur une fausse piste.
-                precision = " — accès refusé (abonnement ou clé)"
-                suite = ("Aucun reset mensuel ne corrigera cela : vérifier l'abonnement "
-                         "et la clé API.")
-            else:
-                precision = f" — HTTP {http}" if http else ""
-                suite = "Source coupée : vérifier le fournisseur."
-            problemes["scrape:fournisseur"] = (
-                f"🕷 *{source} ne répond plus*{precision}. La collecte continue sur "
-                f"l'autre source seule.\n"
-                f"   Les passes suivantes peuvent finir « terminées » avec zéro contact "
-                f"et consommer les créneaux du jour. {suite}")
+        # (13/10) Basile retiré : Serper est la seule source, `blocked` suffit.
     except Exception:  # noqa: BLE001 — pas de statut = pas d'alerte, ce n'est pas un problème
         pass
 

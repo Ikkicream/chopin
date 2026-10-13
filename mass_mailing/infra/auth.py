@@ -31,8 +31,20 @@ DUREE_ACTIVATION_H = 48
 EMETTEUR_TOTP = "Mass Email"
 
 
+# Comptes, sessions et clients sont des tables de PLATEFORME : toujours dans `mass_mailing`,
+# quel que soit le client dont la requête porte le schéma (SaaS, 13/10/2026).
+def _ecrire(sql, params=None):
+    with pg.espace(pg.SCHEMA):
+        return pg.ecrire(sql, params)
+
+
+def _ligne(sql, params=None):
+    with pg.espace(pg.SCHEMA):
+        return pg.ligne(sql, params)
+
+
 def appliquer_schema() -> None:
-    pg.ecrire("""
+    _ecrire("""
         CREATE TABLE IF NOT EXISTS utilisateurs (
             id               BIGSERIAL PRIMARY KEY,
             identifiant      TEXT        NOT NULL UNIQUE,
@@ -58,6 +70,27 @@ def appliquer_schema() -> None:
         -- Clé TOTP proposée à l'activation, GARDÉE tant que le compte n'est pas activé :
         -- recharger la page ne doit pas changer le QR code déjà scanné (vécu le 26/09).
         ALTER TABLE utilisateurs ADD COLUMN IF NOT EXISTS totp_en_attente TEXT;
+
+        -- SaaS (13/10/2026) : les clients de la plateforme, chacun dans son schéma.
+        CREATE TABLE IF NOT EXISTS clients (
+            id           BIGSERIAL PRIMARY KEY,
+            slug         TEXT        NOT NULL UNIQUE CHECK (slug ~ '^[a-z][a-z0-9_]{1,40}$'),
+            nom          TEXT        NOT NULL,
+            schema_pg    TEXT        NOT NULL UNIQUE,
+            statut       TEXT        NOT NULL DEFAULT 'actif' CHECK (statut IN ('actif','suspendu')),
+            -- Un client n'envoie QUE par Resend ou SES (décision du 13/10) : jamais Sweego.
+            fournisseur  TEXT        NOT NULL DEFAULT 'resend' CHECK (fournisseur IN ('resend','ses')),
+            reply_to     TEXT,
+            raison_sociale TEXT,
+            adresse_postale TEXT,
+            created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+        ALTER TABLE utilisateurs ADD COLUMN IF NOT EXISTS client_id BIGINT REFERENCES clients(id) ON DELETE CASCADE;
+        -- Prénom (13/10) : la phrase de l'accueil s'adresse à la personne (« Camille, votre compte… »).
+        ALTER TABLE utilisateurs ADD COLUMN IF NOT EXISTS prenom TEXT;
+        ALTER TABLE utilisateurs DROP CONSTRAINT IF EXISTS utilisateurs_role_check;
+        ALTER TABLE utilisateurs ADD CONSTRAINT utilisateurs_role_check CHECK (
+            (role = 'superadmin' AND client_id IS NULL) OR (role = 'client' AND client_id IS NOT NULL));
     """)
 
 
@@ -90,27 +123,33 @@ def uri_totp(identifiant: str, secret: str) -> str:
 
 # ── Comptes ──────────────────────────────────────────────────────────────────
 
-def creer_invitation(identifiant: str, email: str | None = None) -> str:
-    """Crée (ou réinitialise) un compte et rend son jeton d'activation."""
+def creer_invitation(identifiant: str, email: str | None = None, client_id: int | None = None,
+                     prenom: str | None = None) -> str:
+    """Crée (ou réinitialise) un compte et rend son jeton d'activation. `client_id` → compte client."""
     jeton = secrets.token_urlsafe(32)
-    pg.ecrire("""INSERT INTO utilisateurs (identifiant, email, jeton_activation, activation_expire_at, actif)
-                 VALUES (%(i)s, %(e)s, %(j)s, now() + make_interval(hours => %(h)s), false)
+    _ecrire("""INSERT INTO utilisateurs (identifiant, email, jeton_activation, activation_expire_at, actif,
+                                       role, client_id)
+                 VALUES (%(i)s, %(e)s, %(j)s, now() + make_interval(hours => %(h)s), false,
+                         %(r)s, %(c)s)
                  ON CONFLICT (identifiant) DO UPDATE SET jeton_activation = EXCLUDED.jeton_activation,
                       activation_expire_at = EXCLUDED.activation_expire_at, email = COALESCE(EXCLUDED.email, utilisateurs.email)""",
               {"i": identifiant.strip().lower(), "e": email, "j": hashlib.sha256(jeton.encode()).hexdigest(),
-               "h": DUREE_ACTIVATION_H})
+               "h": DUREE_ACTIVATION_H, "r": "client" if client_id else "superadmin", "c": client_id})
+    if prenom and prenom.strip():
+        _ecrire("UPDATE utilisateurs SET prenom = %(p)s WHERE identifiant = %(i)s",
+                {"p": prenom.strip()[:60], "i": identifiant.strip().lower()})
     return jeton
 
 
 def lire_invitation(jeton: str) -> dict | None:
     """L'invitation, avec sa clé TOTP en attente (créée au premier affichage, puis stable)."""
     j = hashlib.sha256((jeton or "").encode()).hexdigest()
-    u = pg.ligne("""SELECT id, identifiant, totp_en_attente FROM utilisateurs
+    u = _ligne("""SELECT id, identifiant, totp_en_attente FROM utilisateurs
                      WHERE jeton_activation = %(j)s AND activation_expire_at > now()""", {"j": j})
     if u and not u["totp_en_attente"]:
-        pg.ecrire("UPDATE utilisateurs SET totp_en_attente = %(s)s WHERE id = %(i)s AND totp_en_attente IS NULL",
+        _ecrire("UPDATE utilisateurs SET totp_en_attente = %(s)s WHERE id = %(i)s AND totp_en_attente IS NULL",
                   {"s": nouveau_secret(), "i": u["id"]})
-        u = pg.ligne("SELECT id, identifiant, totp_en_attente FROM utilisateurs WHERE id = %(i)s", {"i": u["id"]})
+        u = _ligne("SELECT id, identifiant, totp_en_attente FROM utilisateurs WHERE id = %(i)s", {"i": u["id"]})
     return u
 
 
@@ -125,16 +164,16 @@ def activer(jeton: str, mot_de_passe: str, code: str) -> tuple[dict | None, str]
         return None, ("Code à 6 chiffres incorrect. Vérifiez que l'application affiche bien le compte "
                       "« Mass Email: camille » scanné sur CETTE page, et saisissez le code en cours.")
     secret = u["totp_en_attente"]
-    pg.ecrire("""UPDATE utilisateurs SET mot_de_passe = %(p)s, totp_secret = %(s)s, actif = true,
+    _ecrire("""UPDATE utilisateurs SET mot_de_passe = %(p)s, totp_secret = %(s)s, actif = true,
                         jeton_activation = NULL, activation_expire_at = NULL, totp_en_attente = NULL
                   WHERE id = %(i)s""",
               {"p": bcrypt.hashpw(mot_de_passe.encode(), bcrypt.gensalt()).decode(), "s": secret, "i": u["id"]})
-    pg.ecrire("DELETE FROM sessions WHERE utilisateur_id = %(i)s", {"i": u["id"]})
+    _ecrire("DELETE FROM sessions WHERE utilisateur_id = %(i)s", {"i": u["id"]})
     return u, ""
 
 
 def verifier_identifiants(identifiant: str, mot_de_passe: str) -> dict | None:
-    u = pg.ligne("SELECT * FROM utilisateurs WHERE identifiant = %(i)s AND actif",
+    u = _ligne("SELECT * FROM utilisateurs WHERE identifiant = %(i)s AND actif",
                  {"i": (identifiant or "").strip().lower()})
     # Toujours un bcrypt, même sans compte : le temps de réponse ne trahit pas l'existence.
     empreinte = (u or {}).get("mot_de_passe") or "$2b$12$" + "." * 53
@@ -149,23 +188,26 @@ def verifier_identifiants(identifiant: str, mot_de_passe: str) -> dict | None:
 
 def ouvrir_session(utilisateur_id: int, ip: str = "", user_agent: str = "") -> str:
     jeton = "mm_" + secrets.token_urlsafe(40)
-    pg.ecrire("""INSERT INTO sessions (jeton, utilisateur_id, expire_at, ip, user_agent)
+    _ecrire("""INSERT INTO sessions (jeton, utilisateur_id, expire_at, ip, user_agent)
                  VALUES (%(j)s, %(u)s, now() + make_interval(days => %(d)s), %(ip)s, %(ua)s)""",
               {"j": hashlib.sha256(jeton.encode()).hexdigest(), "u": utilisateur_id, "d": DUREE_SESSION_JOURS,
                "ip": ip[:64], "ua": user_agent[:300]})
-    pg.ecrire("UPDATE utilisateurs SET derniere_connexion_at = now() WHERE id = %(u)s", {"u": utilisateur_id})
-    pg.ecrire("DELETE FROM sessions WHERE expire_at < now()")
+    _ecrire("UPDATE utilisateurs SET derniere_connexion_at = now() WHERE id = %(u)s", {"u": utilisateur_id})
+    _ecrire("DELETE FROM sessions WHERE expire_at < now()")
     return jeton
 
 
 def session(jeton: str) -> dict | None:
     if not jeton or not jeton.startswith("mm_"):
         return None
-    return pg.ligne("""SELECT u.id, u.identifiant, u.email, u.role FROM sessions s
+    return _ligne("""SELECT u.id, u.identifiant, u.email, u.role, u.client_id, u.prenom,
+                              c.slug AS client_slug, c.schema_pg AS client_schema, c.statut AS client_statut
+                         FROM sessions s
                          JOIN utilisateurs u ON u.id = s.utilisateur_id
+                         LEFT JOIN clients c ON c.id = u.client_id
                         WHERE s.jeton = %(j)s AND s.expire_at > now() AND u.actif""",
                     {"j": hashlib.sha256(jeton.encode()).hexdigest()})
 
 
 def fermer_session(jeton: str) -> None:
-    pg.ecrire("DELETE FROM sessions WHERE jeton = %(j)s", {"j": hashlib.sha256((jeton or "").encode()).hexdigest()})
+    _ecrire("DELETE FROM sessions WHERE jeton = %(j)s", {"j": hashlib.sha256((jeton or "").encode()).hexdigest()})

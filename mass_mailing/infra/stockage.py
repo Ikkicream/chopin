@@ -30,13 +30,15 @@ BASE_DIR = Path(__file__).resolve().parent.parent.parent   # …/genesis
 RACINE = Path(os.environ.get("MASS_MAILING_STOCKAGE",
                              BASE_DIR / "data" / "mass_mailing"))
 
-GENRES = {"csv": ".csv", "html": ".html"}
+GENRES = {"csv": ".csv", "html": ".html",
+          # Images des mails (13/10/2026) : hébergées ici au lieu d'être intégrées en base64.
+          "img": ".img"}
 
 # Plafond de sécurité codé en dur, AU-DESSUS du réglage `settings.max_csv_bytes` :
 # même un réglage saisi de travers ne doit pas pouvoir faire avaler 2 Go au worker.
 PLAFOND_ABSOLU = 200 * 1024 * 1024
 
-_CLE = re.compile(r"^(csv|html)/[0-9a-f]{2}/[0-9a-f]{64}\.(csv|html)$")
+_CLE = re.compile(r"^(csv|html|img)/[0-9a-f]{2}/[0-9a-f]{64}\.(csv|html|img)$")
 
 
 class StockageErreur(ValueError):

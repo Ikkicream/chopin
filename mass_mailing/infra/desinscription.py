@@ -20,7 +20,7 @@ import os
 import secrets
 from pathlib import Path
 
-from . import stockage
+from . import pg, stockage
 
 # Depuis le 2026-09-26, Mass Email a son propre nom : les nouveaux liens (désinscription,
 # page de rappel, version en ligne, piège) y pointent. Les liens déjà envoyés sur
@@ -30,13 +30,28 @@ CHEMIN = "/api/public/mass-mailing/desinscription"
 _SECRET_FICHIER = stockage.RACINE / ".secret_desinscription"
 
 
-def _secret() -> bytes:
+def _secret_maitre() -> bytes:
     if not _SECRET_FICHIER.exists():
         stockage.RACINE.mkdir(parents=True, exist_ok=True)
         fd = os.open(_SECRET_FICHIER, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(secrets.token_hex(32))
     return bytes.fromhex(Path(_SECRET_FICHIER).read_text().strip())
+
+
+def _secret() -> bytes:
+    """Clé de signature de l'espace COURANT. Espace interne : la clé maître (les liens déjà
+    envoyés restent valides). Espace client : une clé dérivée du schéma — un lien signé pour
+    un client est invalide dans tout autre espace (SaaS, 13/10/2026)."""
+    maitre = _secret_maitre()
+    s = pg.schema_courant()
+    return maitre if s == pg.SCHEMA else hmac.new(maitre, f"espace:{s}".encode(), hashlib.sha256).digest()
+
+
+def param_espace(prefixe: str = "&") -> str:
+    """`&e=<client>` à ajouter aux liens publics d'un espace client ; rien en interne."""
+    s = pg.schema_courant()
+    return "" if s == pg.SCHEMA else f"{prefixe}e={s[4:]}"
 
 
 def _signe(recipient_id: int) -> str:
@@ -59,7 +74,7 @@ def lire_jeton(t: str) -> int | None:
 
 
 def url(recipient_id: int) -> str:
-    return f"{BASE_PUBLIQUE}{CHEMIN}?t={jeton(recipient_id)}"
+    return f"{BASE_PUBLIQUE}{CHEMIN}?t={jeton(recipient_id)}{param_espace()}"
 
 
 # ── Page miroir (« Voir la version en ligne ») ──────────────────────────────
@@ -72,7 +87,7 @@ def _signe_campagne(campaign_id: str) -> str:
 
 
 def url_miroir(campaign_id: str) -> str:
-    return f"{BASE_PUBLIQUE}{CHEMIN_MIROIR}?c={campaign_id}.{_signe_campagne(str(campaign_id))}"
+    return f"{BASE_PUBLIQUE}{CHEMIN_MIROIR}?c={campaign_id}.{_signe_campagne(str(campaign_id))}{param_espace()}"
 
 
 def lire_jeton_miroir(c: str) -> str | None:

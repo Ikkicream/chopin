@@ -112,11 +112,13 @@ def creer_lots(job: dict, *, credit: Callable[[], dict] = mailnjoy.credit) -> di
         if not ids:
             raise ErreurDefinitive("aucune adresse à valider dans cette cible")
 
+        # Fichier déjà vérifié par Mailnjoy : aucun appel, donc aucun crédit à contrôler.
+        fichier = cible_verifiee_par_fichier(tv)
         # Garde-fou crédits AVANT de figer quoi que ce soit.
-        c = credit()
+        c = {"ok": True, "credit": None} if fichier else credit()
         if not c.get("ok"):
             raise ErreurDefinitive(f"crédit Mailnjoy illisible : {c.get('erreur')}")
-        if int(c.get("credit") or 0) < len(ids):
+        if not fichier and int(c.get("credit") or 0) < len(ids):
             raise ErreurDefinitive(
                 f"crédit Mailnjoy insuffisant : {c.get('credit')} pour {len(ids)} adresses")
 
@@ -139,7 +141,8 @@ def creer_lots(job: dict, *, credit: Callable[[], dict] = mailnjoy.credit) -> di
         cur.execute("""UPDATE campaigns SET status = 'validating_list', updated_at = now()
                         WHERE id = %(c)s""", {"c": campaign_id})
         _audit(cur, campaign_id, "validation.started",
-               f"{len(ids)} adresses soumises à Mailnjoy en {len(lots)} lots de {taille} max",
+               (f"{len(ids)} adresses : verdicts Mailnjoy repris du fichier (0 crédit), {len(lots)} lots"
+                if fichier else f"{len(ids)} adresses soumises à Mailnjoy en {len(lots)} lots de {taille} max"),
                {"lots": len(lots), "adresses": len(ids), "credit_avant": c.get("credit")})
         empiles = _empiler_lots_en_attente(cur, campaign_id, tv)
 
@@ -188,6 +191,11 @@ def valider_lot(job: dict, *, verifier: Callable[[str], dict] = mailnjoy.verifie
             return {"deja_valide": True}
         raise ErreurDefinitive(f"lot introuvable ou dans l'état « {etat} »")
 
+    tv = pg.valeur("SELECT target_version_id FROM validation_batches WHERE id = %(l)s", {"l": lot_id})
+    if cible_verifiee_par_fichier(tv):
+        n = _reprendre_verdicts_fichier(lot_id)
+        return {**finaliser_lot(lot_id), "source": "fichier", "repris": n}
+
     a_faire = pg.lignes("""SELECT id, email_normalized FROM recipients
                             WHERE validation_batch_id = %(l)s AND validation_status = 'pending'
                             ORDER BY id""", {"l": lot_id})
@@ -215,7 +223,7 @@ def valider_lot(job: dict, *, verifier: Callable[[str], dict] = mailnjoy.verifie
         tampon.clear()
 
     with ThreadPoolExecutor(fils) as ex:
-        for dest, res in zip(a_faire, ex.map(lambda d: verifier(d["email_normalized"]), a_faire)):
+        for dest, res in zip(a_faire, ex.map(pg.meme_espace(lambda d: verifier(d["email_normalized"])), a_faire)):
             if arret:
                 continue          # les appels déjà lancés se terminent, on n'écrit plus rien
             if res.get("ok"):
@@ -433,3 +441,67 @@ def progression(campaign_id: str) -> dict:
 
 
 EXECUTEURS = {JOB_CREER: creer_lots, JOB_VALIDER: valider_lot}
+
+
+# ── Fichier déjà vérifié par Mailnjoy (13/10/2026) ───────────────────────────
+# Camille importe des listes déjà passées chez Mailnjoy : les revalider coûterait les
+# crédits une deuxième fois. Le verdict du fichier (gardé brut à l'import dans
+# `validation_reason`, préfixe « fichier: ») devient la décision, puis la politique
+# d'éligibilité s'applique exactement comme après un vrai passage Mailnjoy.
+
+def cible_verifiee_par_fichier(target_version_id) -> bool:
+    if not target_version_id:
+        return False
+    return bool(pg.valeur("""SELECT analysis_report ? 'validation_fichier' FROM campaign_target_versions
+                              WHERE id = %(t)s""", {"t": target_version_id}))
+
+
+def _sans_accents(x: str) -> str:
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFD", (x or "").lower()) if unicodedata.category(c) != "Mn")
+
+
+def decision_fichier(statut: str, categorie: str) -> tuple[str, str]:
+    """Verdict écrit dans un export (Mailnjoy ou autre outil) → (décision, motif).
+    Prudente : ce qu'on ne reconnaît pas est `unknown` (écarté par la politique par défaut)."""
+    s, c = _sans_accents(statut).strip(), _sans_accents(categorie).strip()
+    if not s and not c:
+        return "valid", "liste déjà nettoyée (fichier sans colonne de verdict)"
+    tout = f"{s} {c}"
+    if "spamtrap" in tout or "spam trap" in tout:
+        return "invalid", "spamtrap (fichier)"
+    if any(k in tout for k in ("disposable", "jetable", "temporaire")):
+        return "disposable", "adresse jetable (fichier)"
+    if any(k in s for k in ("invalid", "invalide", "incorrect", "undeliverable", "non delivrable", "bounce", "full", "pleine")) or "unsafe" in c:
+        return "invalid", f"{statut or categorie} (fichier)"
+    if any(k in tout for k in ("catch", "accept_all", "accept all", "risky", "risque", "suspect")):
+        return "risky", f"{statut} {categorie} (fichier)".strip()
+    if any(k in tout for k in ("unknown", "inconnu", "indetermine")):
+        return "unknown", f"{statut or categorie} (fichier)"
+    if any(k in s for k in ("valid", "valide", "ok", "deliverable", "delivrable", "safe")) or c in ("safe", "very_safe", "very safe"):
+        if c and c not in ("safe", "very_safe", "very safe", "sur", "tres sur"):
+            return "risky", f"valide mais catégorie {categorie} (fichier)"
+        return ("role", "adresse de rôle (fichier)") if "role" in tout else ("valid", "délivrable (fichier)")
+    return "unknown", f"verdict non reconnu « {statut} {categorie} » (fichier)".strip()
+
+
+def _reprendre_verdicts_fichier(lot_id: str) -> int:
+    lignes = pg.lignes("""SELECT id, validation_reason FROM recipients
+                           WHERE validation_batch_id = %(l)s AND validation_status = 'pending'""", {"l": lot_id})
+    maj = []
+    for r in lignes:
+        brut = (r["validation_reason"] or "").removeprefix("fichier:")
+        statut, _, categorie = brut.partition("/")
+        if brut == "nettoye":
+            statut = categorie = ""
+        dec, motif = decision_fichier(statut, categorie)
+        maj.append((r["id"], dec, f"fichier:{brut}"[:120], motif[:200]))
+    if maj:
+        with pg.connexion() as cur:
+            psycopg2.extras.execute_values(cur, """
+                UPDATE recipients r SET validation_status = v.dec, validation_provider_status = v.brut,
+                       validation_reason = v.motif, validated_at = now(), updated_at = now()
+                  FROM (VALUES %s) AS v(id, dec, brut, motif)
+                 WHERE r.id = v.id AND r.validation_status = 'pending'""", maj)
+    pg.ecrire("""UPDATE validation_batches SET processed_count = total_recipients WHERE id = %(l)s""", {"l": lot_id})
+    return len(maj)

@@ -24,6 +24,11 @@ import re
 RE_MIROIR = re.compile(r"(?i)version\s+(en\s+ligne|web|navigateur)|voir\s+en\s+ligne|dans\s+(votre|le)\s+navigateur"
                        r"|view\s+(it\s+)?(online|in\s+(your\s+)?browser)|web\s+version")
 RE_DESINSCRIPTION = re.compile(r"(?i)d[ée]sinscri|d[ée]sabonn|unsubscribe|opt-?out")
+# Nos blocs, quel que soit l'ordre des attributs : l'éditeur visuel (GrapesJS) les réordonne
+# (13/10 : « class="mm-entete" » après « role= », la ligne n'était plus reconnue).
+RE_ENTETE = re.compile(r'(?is)<table\b[^>]*\bclass="[^"]*\bmm-entete\b[^"]*"[^>]*>.*?</table\s*>')
+RE_ENTETE_CADRE = re.compile(r'(?is)<div\b[^>]*>\s*<table\b[^>]*\bclass="[^"]*\bmm-entete\b[^"]*"[^>]*>.*?</table\s*>\s*</div\s*>')
+RE_PREHEADER = re.compile(r'(?is)<div\b[^>]*\bclass="[^"]*\bmm-preheader\b[^"]*"[^>]*>.*?</div\s*>')
 RE_CACHE = re.compile(r"(?is)display\s*:\s*none|mso-hide\s*:\s*all|max-height\s*:\s*0")
 
 
@@ -69,8 +74,10 @@ def _zone_entete(html: str) -> tuple[int, int]:
     return d, fin
 
 
-def harmoniser(html: str, *, preheader: str = "", url_miroir: str = "") -> tuple[str, list[str]]:
-    """(HTML harmonisé, ce qui a été fait). Ne lève jamais."""
+def harmoniser(html: str, *, preheader: str = "", url_miroir: str = "", ligne_entete: bool = True) -> tuple[str, list[str]]:
+    """(HTML harmonisé, ce qui a été fait). Ne lève jamais.
+    `ligne_entete=False` (option de la campagne, 13/10) : pas de ligne visible « Voir la version en
+    ligne » — la nôtre est RETIRÉE si elle était là ; le pré-en-tête caché reste géré."""
     notes: list[str] = []
     h = html or ""
     if not h.strip() or not url_miroir:
@@ -97,16 +104,23 @@ def harmoniser(html: str, *, preheader: str = "", url_miroir: str = "") -> tuple
             bloc = (f'<div class="mm-preheader" style="display:none;max-height:0;overflow:hidden;opacity:0;'
                     f'mso-hide:all">{_h.escape(preheader)}&#8199;&#65279;&#847;</div>')
             if "mm-preheader" in h:
-                h = re.sub(r'(?is)<div class="mm-preheader"[^>]*>.*?</div>', lambda _m: bloc, h, count=1)
+                h = RE_PREHEADER.sub(lambda _m: bloc, h, count=1)
             else:
                 d = _debut_corps(h)
                 h = h[:d] + bloc + h[d:]
 
         # 3. La ligne d'en-tête : la nôtre si elle existe déjà (mise à jour), sinon celle de
         #    la newsletter réécrite à sa place, sinon ajoutée juste après le pré-en-tête.
+        if not ligne_entete:
+            h, n = RE_ENTETE_CADRE.subn("", h)
+            h, n2 = RE_ENTETE.subn("", h)
+            n += n2
+            if n:
+                notes.append("ligne « Voir la version en ligne » retirée (option de la campagne)")
+            return h, notes
         ligne = _ligne(preheader, url_miroir)
         if "mm-entete" in h:
-            h = re.sub(r'(?is)<table class="mm-entete".*?</table>', lambda _m: ligne, h, count=1)
+            h = RE_ENTETE.sub(lambda _m: ligne, h, count=1)
         else:
             d, f = _zone_entete(h)
             cible = None
@@ -132,7 +146,7 @@ def harmoniser(html: str, *, preheader: str = "", url_miroir: str = "") -> tuple
                     notes.append("ligne « version en ligne » de la newsletter réécrite : pré-en-tête | lien")
             if "mm-entete" not in h:
                 d = _debut_corps(h)
-                m = re.search(r'(?is)<div class="mm-preheader"[^>]*>.*?</div>', h[d:])
+                m = RE_PREHEADER.search(h[d:])
                 pos = d + m.end() if m else d
                 h = (h[:pos] + '<div style="max-width:600px;margin:0 auto;padding:8px 12px;">' + ligne + "</div>" + h[pos:])
                 notes.append("ligne d'en-tête ajoutée : pré-en-tête | Voir la version en ligne")

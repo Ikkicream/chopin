@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import binascii
 import re
+import secrets
 import html as html_lib
 import json
 import sys
@@ -33,6 +34,7 @@ from infra import adresses, mailnjoy, pg, stockage, sweego  # noqa: E402
 from infra import adresses as adresses_mod  # noqa: E402
 from jobs import analyze_csv, clics, envoi, file, validation  # noqa: E402
 from jobs.file import ErreurDefinitive  # noqa: E402
+from infra import clients, fournisseurs  # noqa: E402
 from infra import controle_html, desinscription, domaines, harmonisation, parcours, redaction  # noqa: E402
 from fastapi.responses import JSONResponse, HTMLResponse, Response  # noqa: E402
 
@@ -49,10 +51,22 @@ STATUTS_MESSAGE_EDITABLE = STATUTS_EDITABLES + ("validating_list", "scheduled", 
 
 
 def _superadmin(request: Request) -> str:
+    """Membre connecté : superadmin OU compte client (SaaS, 13/10/2026). L'isolation entre
+    clients n'est pas faite ici mais par le schéma PostgreSQL que le middleware a posé pour
+    la requête : un client ne peut ni lire ni écrire hors de son espace."""
+    sess = getattr(request.state, "session", None) or {}
+    if sess.get("role") not in ("superadmin", "client"):
+        raise HTTPException(status_code=403, detail="Mass Email : accès refusé")
+    return str(sess.get("username") or sess.get("email") or sess.get("user_id") or "superadmin")
+
+
+def _plateforme(request: Request) -> str:
+    """Superadmin seulement : réglages et agents propres à l'infrastructure interne (Sweego,
+    HetrixTools, capacité, rebonds du compte)."""
     sess = getattr(request.state, "session", None) or {}
     if sess.get("role") != "superadmin":
-        raise HTTPException(status_code=403, detail="Mass Mailing est réservé au superadmin")
-    return str(sess.get("username") or sess.get("email") or sess.get("user_id") or "superadmin")
+        raise HTTPException(status_code=403, detail="Réservé à l'administrateur de la plateforme")
+    return str(sess.get("username") or "superadmin")
 
 
 def _audit(campaign_id: str, acteur: str, event: str, resume: str, charge: dict | None = None):
@@ -80,22 +94,30 @@ _CACHE_CREDIT: dict = {"t": 0.0, "v": None}
 
 @router.get("/sante")
 def sante(request: Request):
-    _superadmin(request)
+    _superadmin(request)          # membre : un client voit la santé de SON espace
     if time.time() - _CACHE_CREDIT["t"] > 300:
         _CACHE_CREDIT["v"] = mailnjoy.credit()
         _CACHE_CREDIT["t"] = time.time()
     worker = None
     try:
-        worker = pg.ligne("""SELECT id, seen_at, info,
-                                    extract(epoch FROM now() - seen_at)::int AS age_s
-                               FROM workers ORDER BY seen_at DESC LIMIT 1""")
+        # Un seul worker sert tous les espaces : son battement vit dans l'espace interne.
+        with pg.espace(pg.SCHEMA):
+            worker = pg.ligne("""SELECT id, seen_at, info,
+                                        extract(epoch FROM now() - seen_at)::int AS age_s
+                                   FROM workers ORDER BY seen_at DESC LIMIT 1""")
     except Exception:  # noqa: BLE001
         pass
     return {
         "base": pg.sante(),
         "stockage": stockage.sante(),
-        "mailnjoy": {"configure": mailnjoy.configure(), **(_CACHE_CREDIT["v"] or {})},
+        # Le solde Mailnjoy est celui de la PLATEFORME : un client ne voit que « joignable ».
+        "mailnjoy": ({"configure": mailnjoy.configure(), **(_CACHE_CREDIT["v"] or {})}
+                     if (getattr(request.state, "session", {}) or {}).get("role") == "superadmin"
+                     else {"configure": mailnjoy.configure(), "ok": bool((_CACHE_CREDIT["v"] or {}).get("ok"))}),
         "sweego": {"configure": sweego.configure()},
+        # Service d'envoi de l'espace courant (Sweego en interne, Resend/SES chez un client).
+        "fournisseur": {"nom": fournisseurs.nom(), "libelle": fournisseurs.libelle(),
+                        "configure": fournisseurs.module().configure()},
         "worker": {"vivant": bool(worker and worker["age_s"] < 120),
                    "vu_il_y_a_s": worker["age_s"] if worker else None},
         "file": file.etat(),
@@ -103,6 +125,45 @@ def sante(request: Request):
 
 
 # ── Série quotidienne (courbes de l'accueil) ─────────────────────────────────
+
+@router.get("/stats/volume")
+def volume(request: Request, jours: int = 30):
+    """Accueil simplifié (Camille, 13/10) : une barre par JOUR D'ENVOI, découpée en parts qui
+    s'additionnent exactement au volume envoyé ce jour-là (ouverts / délivrés non ouverts /
+    rebonds / sans retour) ; clics en détail. En tête : les totaux du mois en cours."""
+    _superadmin(request)
+    jours = max(7, min(int(jours), 90))
+    lignes = pg.lignes("""
+        WITH j AS (SELECT generate_series((now() AT TIME ZONE 'Europe/Paris')::date - (%(n)s - 1),
+                                          (now() AT TIME ZONE 'Europe/Paris')::date, '1 day')::date AS jour),
+             r AS (SELECT (submitted_at AT TIME ZONE 'Europe/Paris')::date AS jour,
+                          count(*) AS envoyes,
+                          count(*) FILTER (WHERE opened_at IS NOT NULL AND bounced_at IS NULL) AS ouverts,
+                          count(*) FILTER (WHERE delivered_at IS NOT NULL AND opened_at IS NULL AND bounced_at IS NULL) AS delivres_non_ouverts,
+                          count(*) FILTER (WHERE bounced_at IS NOT NULL) AS rebonds,
+                          count(*) FILTER (WHERE clicked_at IS NOT NULL) AS cliques
+                     FROM recipients WHERE submitted_at IS NOT NULL
+                      AND submitted_at >= (now() - make_interval(days => %(n)s + 1))
+                    GROUP BY 1)
+        SELECT j.jour, COALESCE(r.envoyes, 0) envoyes, COALESCE(r.ouverts, 0) ouverts,
+               COALESCE(r.delivres_non_ouverts, 0) delivres_non_ouverts, COALESCE(r.rebonds, 0) rebonds,
+               COALESCE(r.cliques, 0) cliques
+          FROM j LEFT JOIN r USING (jour) ORDER BY j.jour""", {"n": jours})
+    for x in lignes:
+        x["jour"] = x["jour"].isoformat()
+        x["sans_retour"] = max(0, x["envoyes"] - x["ouverts"] - x["delivres_non_ouverts"] - x["rebonds"])
+    mois = pg.ligne("""SELECT count(*) AS envoyes,
+                              count(*) FILTER (WHERE delivered_at IS NOT NULL) AS livres,
+                              count(*) FILTER (WHERE opened_at IS NOT NULL) AS ouverts,
+                              count(*) FILTER (WHERE clicked_at IS NOT NULL) AS cliques,
+                              count(*) FILTER (WHERE bounced_at IS NOT NULL) AS rebonds,
+                              count(*) FILTER (WHERE complained_at IS NOT NULL) AS plaintes
+                         FROM recipients
+                        WHERE submitted_at >= date_trunc('month', now() AT TIME ZONE 'Europe/Paris') AT TIME ZONE 'Europe/Paris'""") or {}
+    mois["exclus"] = pg.valeur("""SELECT count(*) FROM suppressions WHERE scope = 'global'
+                                    AND occurred_at >= date_trunc('month', now() AT TIME ZONE 'Europe/Paris') AT TIME ZONE 'Europe/Paris'""") or 0
+    return {"jours": lignes, "mois": mois}
+
 
 @router.get("/stats/serie")
 def serie(request: Request, jours: int = 30):
@@ -275,18 +336,31 @@ async def creer(request: Request):
     if mode not in ("progressive", "after_validation"):
         raise HTTPException(status_code=422, detail="mode d'envoi inconnu")
     public = b.get("audience")
-    if public not in ("b2c", "b2b"):
-        raise HTTPException(status_code=422, detail="choisissez le public : particuliers (B2C) ou professionnels (B2B)")
+    if public not in ("b2c", "b2b", "mixte"):
+        raise HTTPException(status_code=422, detail="choisissez le public : particuliers (B2C), professionnels (B2B) ou mixte")
     # Valeurs par défaut de l'expéditeur : celles du profil par défaut, sur le
     # sous-domaine choisi par Camille (news.leclientroi.email, 2026-09-25).
     p = envoi.profil_defaut() or {}
+    domaines_defaut = ["news.leclientroi.email"]
+    if pg.schema_courant() != pg.SCHEMA:
+        # Espace client : JAMAIS le domaine interne. Ses domaines connectés (vérifiés d'abord),
+        # et l'adresse de son 1er expéditeur ; sinon rien — l'étape Message le demandera.
+        doms = [r["domaine"] for r in pg.lignes("""SELECT domaine FROM domaines_envoi
+                    ORDER BY (etat IN ('verifie','pret','warmup','en_service')) DESC, created_at""")]
+        domaines_defaut = doms[:1]
+        e1 = pg.ligne("SELECT adresse, nom_affiche, reply_to FROM expediteurs WHERE actif ORDER BY created_at LIMIT 1")
+        fiche_client = fournisseurs.client_courant() or {}
+        if e1:
+            p = {"from_name": e1["nom_affiche"], "from_email": e1["adresse"], "reply_to": e1["reply_to"]}
+        else:
+            p = {"from_name": fiche_client.get("nom"), "from_email": "hello@", "reply_to": fiche_client.get("reply_to")}
     c = pg.ligne("""INSERT INTO campaigns (internal_name, subject, preheader, dispatch_mode, created_by,
                                            from_name, from_local, reply_to, sending_domains, audience)
                     VALUES (%(n)s, %(s)s, %(p)s, %(m)s, %(a)s, %(fn)s, %(fl)s, %(rt)s, %(sd)s, %(pu)s) RETURNING id""",
                  {"n": nom[:200], "s": (b.get("subject") or "").strip()[:250] or None,
                   "p": (b.get("preheader") or "").strip()[:250] or None, "m": mode, "a": acteur,
                   "fn": p.get("from_name"), "fl": (p.get("from_email") or "info@").split("@")[0] or "info",
-                  "rt": p.get("reply_to"), "sd": ["news.leclientroi.email"], "pu": public})
+                  "rt": p.get("reply_to"), "sd": domaines_defaut, "pu": public})
     _audit(str(c["id"]), acteur, "campaign.created", f"Campagne « {nom} » créée")
     return {"id": str(c["id"])}
 
@@ -344,6 +418,22 @@ async def modifier(campaign_id: str, request: Request):
               for k in ("internal_name", "subject", "preheader") if k in b}
     if "dispatch_mode" in b and b["dispatch_mode"] in ("progressive", "after_validation"):
         champs["dispatch_mode"] = b["dispatch_mode"]
+    if "entete_version_en_ligne" in b:
+        champs["entete_version_en_ligne"] = bool(b["entete_version_en_ligne"])
+    # Fenêtre d'envoi (13/10) : jours ISO 1-7, heures 0-24, étalement. null = défaut de l'espace.
+    if "envoi_heure_debut" in b:
+        v = b["envoi_heure_debut"]
+        champs["envoi_heure_debut"] = None if v is None else max(0, min(23, int(v)))
+    if "envoi_heure_fin" in b:
+        v = b["envoi_heure_fin"]
+        champs["envoi_heure_fin"] = None if v is None else max(1, min(24, int(v)))
+    if "envoi_jours" in b:
+        j = sorted({int(x) for x in (b["envoi_jours"] or []) if 1 <= int(x) <= 7})
+        if b["envoi_jours"] is not None and not j:
+            raise HTTPException(status_code=422, detail="choisissez au moins un jour d'envoi")
+        champs["envoi_jours"] = j or None
+    if "envoi_etale" in b:
+        champs["envoi_etale"] = None if b["envoi_etale"] is None else bool(b["envoi_etale"])
     for k in ("from_name", "reply_to"):
         if k in b:
             champs[k] = (b.get(k) or "").strip()[:200] or None
@@ -359,17 +449,17 @@ async def modifier(campaign_id: str, request: Request):
     if "campaign_type" in b and b["campaign_type"] in ("market", "newsletter"):
         champs["campaign_type"] = b["campaign_type"]
     if "audience" in b:
-        if b["audience"] not in ("b2c", "b2b"):
-            raise HTTPException(status_code=422, detail="public inconnu (b2c ou b2b)")
+        if b["audience"] not in ("b2c", "b2b", "mixte"):
+            raise HTTPException(status_code=422, detail="public inconnu (b2c, b2b ou mixte)")
         champs["audience"] = b["audience"]
     if "sending_domains" in b:
         doms = [str(d).strip().lower() for d in (b.get("sending_domains") or []) if str(d).strip()]
         try:
-            verifies = sweego.domaines_verifies()
+            verifies = fournisseurs.module().domaines_verifies()
         except Exception:  # noqa: BLE001
             verifies = None
         if verifies is not None and any(d not in verifies for d in doms):
-            raise HTTPException(status_code=422, detail="domaine non vérifié chez Sweego")
+            raise HTTPException(status_code=422, detail=f"domaine non vérifié chez {fournisseurs.libelle()}")
         champs["sending_domains"] = doms or None
     if not champs:
         return {"ok": True}
@@ -380,7 +470,7 @@ async def modifier(campaign_id: str, request: Request):
     if "audience" in champs and champs["audience"] != c.get("audience"):
         r = domaines.reevaluer(campaign_id)
         _audit(campaign_id, acteur, "campaign.audience",
-               f"Public : {'particuliers (B2C)' if champs['audience'] == 'b2c' else 'professionnels (B2B)'}"
+               f"Public : {({'b2c': 'particuliers (B2C)', 'b2b': 'professionnels (B2B)'}).get(champs['audience'], 'mixte (B2C + B2B)')}"
                f" — {r['exclues']} adresse(s) écartée(s), {r['reintegrees']} réintégrée(s)", r)
     _recalculer_statut(campaign_id)
     return {"ok": True}
@@ -436,6 +526,10 @@ async def deposer_html(campaign_id: str, request: Request):
     html = ((await request.json()).get("html") or "")
     if not html.strip():
         raise HTTPException(status_code=422, detail="HTML vide")
+    # Images intégrées → hébergées ; structure réparée (13/10/2026).
+    from infra import images
+    html, _ = images.heberger(html)
+    html, _ = images.reparer_corps(html)
     try:
         d = stockage.deposer(html.encode("utf-8"), "html", taille_max=5 * 1024 * 1024)
     except stockage.StockageErreur as e:
@@ -463,7 +557,8 @@ def lire_html(campaign_id: str, request: Request):
     html = stockage.lire(c["html_storage_key"]).decode("utf-8", errors="replace")
     # Tel qu'il partira : en-tête harmonisé (l'éditeur enregistre alors la version propre).
     html = harmonisation.harmoniser(html, preheader=c.get("preheader") or "",
-                                    url_miroir=desinscription.url_miroir(campaign_id))[0]
+                                    url_miroir=desinscription.url_miroir(campaign_id),
+                                    ligne_entete=c.get("entete_version_en_ligne") is not False)[0]
     liens = sweego.liens_du_html(html)
     bas = html.lower()
     return {"html": html, "controles": {
@@ -498,13 +593,16 @@ async def deposer_csv(campaign_id: str, request: Request):
         en_tete = None
     apercu = analyze_csv.apercu(donnees, en_tete)
     nom = (b.get("filename") or "cible.csv")[:255]
+    # Fichier déjà passé chez Mailnjoy : ses verdicts seront repris, 0 crédit (13/10).
+    deja_valide = b.get("deja_valide") is True
     job = file.empiler(analyze_csv.JOB_TYPE, campaign_id=campaign_id,
                        payload={"storage_key": d["storage_key"], "original_filename": nom,
-                                "en_tete": en_tete, "acteur": acteur},
-                       idempotency_key=f"analyze:{campaign_id}:{d['sha256']}:{en_tete}",
+                                "en_tete": en_tete, "acteur": acteur, "validation_fichier": deja_valide},
+                       idempotency_key=f"analyze:{campaign_id}:{d['sha256']}:{en_tete}:{deja_valide}",
                        priority=10)
-    _audit(campaign_id, acteur, "target.uploaded", f"Fichier « {nom} » déposé",
-           {"file_hash": d["sha256"], "taille": d["taille"], "en_tete": en_tete})
+    _audit(campaign_id, acteur, "target.uploaded",
+           f"Fichier « {nom} » déposé" + (" (déjà vérifié par Mailnjoy : verdicts repris)" if deja_valide else ""),
+           {"file_hash": d["sha256"], "taille": d["taille"], "en_tete": en_tete, "deja_valide": deja_valide})
     return {"ok": True, "apercu": apercu, "job": job, "taille": d["taille"], "fichier": nom}
 
 
@@ -520,6 +618,14 @@ def estimation(campaign_id: str, request: Request):
                            AND import_status = 'imported' AND eligibility_status = 'pending'""",
                       {"t": c["target_version_id"]}) or 0
     r = pg.ligne("SELECT validation_batch_size, mailnjoy_concurrency FROM settings")
+    if validation.cible_verifiee_par_fichier(c["target_version_id"]):
+        # Verdicts repris du fichier : ni crédit ni attente Mailnjoy.
+        rap = pg.valeur("SELECT analysis_report->'validation_fichier' FROM campaign_target_versions WHERE id = %(t)s",
+                        {"t": c["target_version_id"]}) or {}
+        return {"adresses": int(n), "credits_disponibles": None, "credit_ok": True, "source": "fichier",
+                "cout_credits": 0, "fichier": rap,
+                "lots": -(-int(n) // int(r["validation_batch_size"])) if n else 0,
+                "duree_estimee_min": 0, "statut": c["status"]}
     cr = mailnjoy.credit()
     # Débit mesuré le 2026-09-25 : ~1,55 adresse/s à 10 appels simultanés.
     par_s = 0.155 * max(1, int(r["mailnjoy_concurrency"]))
@@ -548,7 +654,9 @@ async def lancer_validation(campaign_id: str, request: Request):
                        payload={"acteur": acteur}, idempotency_key=f"creer_lots:{campaign_id}",
                        priority=5)
     _audit(campaign_id, acteur, "validation.requested",
-           f"Validation Mailnjoy confirmée pour {attendu} adresses")
+           (f"Verdicts Mailnjoy du fichier repris pour {attendu} adresses (0 crédit)"
+            if validation.cible_verifiee_par_fichier(c["target_version_id"])
+            else f"Validation Mailnjoy confirmée pour {attendu} adresses"))
     return {"ok": True, "job": job}
 
 
@@ -571,9 +679,37 @@ def archiver(campaign_id: str, request: Request):
     c = _campagne(campaign_id)
     if c["status"] in ("validating_list", "scheduled", "sending"):
         raise HTTPException(status_code=409, detail="impossible d'archiver une campagne en cours")
+    if not c.get("started_at"):
+        raise HTTPException(status_code=409, detail="campagne jamais envoyée : supprimez-la plutôt")
     pg.ecrire("UPDATE campaigns SET status = 'archived', updated_at = now() WHERE id = %(c)s",
               {"c": campaign_id})
     _audit(campaign_id, acteur, "campaign.archived", "Campagne archivée")
+    return {"ok": True}
+
+
+@router.delete("/campaigns/{campaign_id}")
+def supprimer_campagne(campaign_id: str, request: Request):
+    """Supprimer une campagne qui n'est JAMAIS partie (Camille, 13/10) : brouillon, test raté…
+    Dès qu'un seul mail est parti, elle ne se supprime plus : on l'archive (statistiques,
+    journal et preuves de consentement conservés). Tout ce qui lui est rattaché suit
+    (destinataires, lots, jobs, clics… : ON DELETE CASCADE)."""
+    acteur = _superadmin(request)
+    c = _campagne(campaign_id)
+    if c["status"] in ("validating_list", "scheduled", "sending"):
+        raise HTTPException(status_code=409, detail="campagne en cours : mettez-la en pause ou déprogrammez-la d'abord")
+    partis = pg.valeur("SELECT count(*) FROM recipients WHERE campaign_id = %(c)s AND submitted_at IS NOT NULL",
+                       {"c": campaign_id}) or 0
+    if partis or c.get("started_at"):
+        raise HTTPException(status_code=409, detail=f"{partis} mail(s) déjà parti(s) : archivez-la plutôt (l'historique est conservé)")
+    pg.ecrire("DELETE FROM campaigns WHERE id = %(c)s", {"c": campaign_id})
+    try:
+        schema = pg.schema_courant()
+        with pg.espace(pg.SCHEMA):
+            pg.ecrire("DELETE FROM apprentissage_observations WHERE schema_pg = %(s)s AND campaign_id = %(c)s",
+                      {"s": schema, "c": campaign_id})
+    except Exception:  # noqa: BLE001 — table absente : rien à nettoyer
+        pass
+    _audit_global(acteur, "campaign.deleted", f"Campagne « {c['internal_name']} » ({campaign_id}) supprimée — jamais envoyée")
     return {"ok": True}
 
 
@@ -684,7 +820,8 @@ def envoyer_bat(campaign_id: str, request: Request, corps: dict):
         raise HTTPException(status_code=409, detail="expéditeur non configuré (étape Message)")
     html = sweego.nettoyer_html(stockage.lire(c["html_storage_key"]).decode("utf-8", "replace"))
     html = harmonisation.harmoniser(html, preheader=c.get("preheader") or "",
-                                    url_miroir=desinscription.url_miroir(campaign_id))[0]
+                                    url_miroir=desinscription.url_miroir(campaign_id),
+                                    ligne_entete=c.get("entete_version_en_ligne") is not False)[0]
     texte = (c.get("text_content") or "").strip() or sweego.html_vers_texte(html)
     resultats = []
     for e in adresses:
@@ -701,10 +838,12 @@ def envoyer_bat(campaign_id: str, request: Request, corps: dict):
         piege = bool(clics.regles().get("piege_actif", True))
         if piege:
             corps_html = clics.ajouter_piege(corps_html, 0)
-        r = sweego.envoyer_un(destinataire=e, subject=c["subject"],
+        # Clé d'idempotence unique par BAT : Resend fusionnerait sinon deux BAT en 24 h.
+        r = fournisseurs.module().envoyer_un(destinataire=e, subject=c["subject"],
                               html_str=corps_html,
                               texte=texte + desinscription.texte_pied(0) + (clics.texte_piege(0) if piege else ""),
-                              expediteur=exp, campagne="mm-bat", tags=["mm-bat"],
+                              expediteur={**exp, "idempotence": f"mm-bat:{campaign_id}:{e}:{secrets.token_hex(6)}"},
+                              campagne="mm-bat", tags=["mm-bat"],
                               url_desinscription=desinscription.url(0))
         resultats.append({"adresse": e, "ok": bool(r.get("ok")), "erreur": r.get("erreur"),
                           "de": exp["from_email"]})
@@ -810,6 +949,65 @@ def desinscription_un_clic(t: str = ""):
 
 # ── Planification ────────────────────────────────────────────────────────────
 
+@router.get("/campaigns/{campaign_id}/calendrier")
+def calendrier(campaign_id: str, request: Request, depart: str | None = None):
+    """Calendrier PRÉVISIONNEL d'envoi (Camille, 13/10 : « quel jour, quel créneau, quelle plage ? ») :
+    simule jour par jour avec la fenêtre de la campagne, les plafonds de warm-up de chaque adresse,
+    la limite d'offre du fournisseur et les envois déjà faits. Rien n'est écrit."""
+    _superadmin(request)
+    import math
+    from datetime import date as _date, datetime as _dt, timedelta as _td
+    c = _campagne(campaign_id)
+    fen = envoi.fenetre(c)
+    restants = pg.valeur("""SELECT count(*) FROM recipients WHERE campaign_id = %(c)s AND target_version_id = %(t)s
+                              AND eligibility_status = 'eligible' AND submitted_at IS NULL""",
+                         {"c": campaign_id, "t": c["target_version_id"]}) or 0
+    maintenant = _dt.now(envoi.PARIS)
+    try:
+        t0 = _dt.fromisoformat(depart).astimezone(envoi.PARIS) if depart else (
+            c["scheduled_at"].astimezone(envoi.PARIS) if c.get("scheduled_at") else maintenant)
+    except ValueError:
+        t0 = maintenant
+    t0 = max(t0, maintenant)
+    client = pg.schema_courant() != pg.SCHEMA
+    exps = pg.lignes("SELECT * FROM expediteurs WHERE actif") if client else []
+    reglage = pg.ligne("SELECT max_rate_per_minute FROM settings") or {}
+    jours, reste, j = [], int(restants), t0.date()
+    deja_auj = pg.valeur("""SELECT count(*) FROM recipients WHERE submitted_at >=
+                             date_trunc('day', now() AT TIME ZONE 'Europe/Paris') AT TIME ZONE 'Europe/Paris'""") or 0
+    for k in range(0, 180):
+        if reste <= 0:
+            break
+        jour = t0.date() + _td(days=k)
+        if jour.isoweekday() not in fen["jours"]:
+            continue
+        debut_h = fen["debut"]
+        if jour == maintenant.date():
+            if t0.hour >= fen["fin"]:
+                continue
+            debut_h = max(fen["debut"], t0.hour)
+        heures = fen["fin"] - debut_h
+        if client:
+            cap = sum(min(clients.plafond_du_jour(e, jour), e.get("plafond_fournisseur") or 10**9) for e in exps)
+            if jour == maintenant.date():
+                cap = max(0, cap - int(deja_auj))
+            if not exps:
+                break
+        else:
+            cap = int(reglage.get("max_rate_per_minute") or 100) * 60 * heures
+        vol = min(reste, cap)
+        if vol <= 0:
+            continue
+        reste -= vol
+        jours.append({"date": jour.isoformat(), "jour": envoi.JOURS_FR[jour.isoweekday()], "volume": vol,
+                      "de": f"{debut_h}h", "a": f"{fen['fin']}h",
+                      "par_heure": math.ceil(vol / max(1, heures)) if fen["etale"] else None, "plafond": cap})
+    return {"fenetre": {**fen, "jours_libelles": [envoi.JOURS_FR[x] for x in fen["jours"]]}, "restants": int(restants),
+            "depart": t0.isoformat(), "jours": jours, "non_planifies": max(0, reste),
+            "fin_estimee": jours[-1]["date"] if jours and reste <= 0 else None,
+            "sans_expediteur": client and not exps}
+
+
 @router.post("/campaigns/{campaign_id}/planifier")
 async def planifier(campaign_id: str, request: Request):
     """Programme l'envoi à `date` (ISO, fuseau inclus), ou tout de suite si `date` est nul.
@@ -877,7 +1075,20 @@ async def analyser_html(campaign_id: str, request: Request):
         objet=b.get("objet") if b.get("objet") is not None else (c["subject"] or ""),
         preheader=b.get("preheader") if b.get("preheader") is not None else (c["preheader"] or ""),
         expediteur=profil or {}, url_miroir=desinscription.url_miroir(campaign_id),
-        tester_liens=b.get("tester_liens", True), rappel=c.get("rappel"))
+        tester_liens=b.get("tester_liens", True), rappel=c.get("rappel"),
+        ligne_entete=c.get("entete_version_en_ligne") is not False)
+
+
+@public_router.get("/img/{nom}")
+def image_publique(nom: str):
+    """Images des mails hébergées par Mass Email (adresse = empreinte du contenu : immuable)."""
+    from fastapi.responses import Response
+    from infra import images
+    r = images.lire(nom)
+    if not r:
+        return Response(status_code=404)
+    return Response(r[0], media_type=r[1], headers={"Cache-Control": "public, max-age=31536000, immutable",
+                                                   "X-Robots-Tag": "noindex"})
 
 
 @public_router.get("/vue", response_class=HTMLResponse)
@@ -889,7 +1100,8 @@ def page_miroir(c: str = ""):
         return HTMLResponse(_PAGE.format(titre="Message introuvable",
                                          texte="Ce lien n'est pas ou plus valide."), status_code=404)
     html = harmonisation.harmoniser(stockage.lire(camp["html_storage_key"]).decode("utf-8", "replace"),
-                                    preheader=camp.get("preheader") or "", url_miroir=desinscription.url_miroir(cid))[0]
+                                    preheader=camp.get("preheader") or "", url_miroir=desinscription.url_miroir(cid),
+                                    ligne_entete=camp.get("entete_version_en_ligne") is not False)[0]
     return HTMLResponse(html, headers={"X-Robots-Tag": "noindex"})
 
 
@@ -897,12 +1109,23 @@ def page_miroir(c: str = ""):
 def lister_domaines(request: Request):
     """Sous-domaines déclarés chez Sweego ; `cheffer` = celui qu'utilise le cold email."""
     _superadmin(request)
+    if fournisseurs.nom() != "sweego":
+        # Espace client : SES domaines connectés à CET espace, vérifiés chez son fournisseur.
+        mod = fournisseurs.module()
+        try:
+            chez = {d["domain"]: d for d in mod.domaines(force=True)}
+        except Exception:  # noqa: BLE001
+            chez = {}
+        propres = [r["domaine"] for r in pg.lignes("SELECT domaine FROM domaines_envoi ORDER BY created_at")]
+        return {"domaines": [{"domain": d, "is_verified": bool(chez.get(d, {}).get("is_verified")),
+                              "status": chez.get(d, {}).get("status"), "cheffer": False} for d in propres],
+                "fournisseur": fournisseurs.nom()}
     try:
         doms = sweego.domaines(force=True)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"Sweego injoignable : {str(e)[:150]}") from e
     cheffer = sweego._env("SWEEGO_DOMAIN", "")
-    return {"domaines": [{**d, "cheffer": d["domain"] == cheffer} for d in doms]}
+    return {"domaines": [{**d, "cheffer": d["domain"] == cheffer} for d in doms], "fournisseur": "sweego"}
 
 
 @router.get("/campaigns/{campaign_id}/sweego/champs")
@@ -916,6 +1139,20 @@ def champs_sweego(campaign_id: str, request: Request):
     exp = envoi.expediteur(c, profil)
     if not exp:
         return {"champs": [], "erreur": "expéditeur non configuré"}
+    mod = fournisseurs.module()
+    if mod is not sweego:
+        # Le VRAI message : sinon le contrôle de taille (Gmail coupe à 102 Ko) mesure un leurre.
+        vrai = stockage.lire(c["html_storage_key"]).decode("utf-8", "replace") if c["html_storage_key"] else "<p>…</p>"
+        essai = mod.envoyer_un(destinataire="destinataire@example.com", subject=c["subject"] or "",
+                               html_str=vrai, texte="…", expediteur={**exp, "_corps_seulement": True},
+                               campagne=f"mm-{campaign_id}", tags=[envoi.etiquette(campaign_id)],
+                               url_desinscription=desinscription.url(0))
+        try:
+            verifies = mod.domaines_verifies()
+        except Exception:  # noqa: BLE001
+            verifies = None
+        return {"champs": mod.valider_corps(essai.get("corps") or {}, verifies), "from": exp["from_email"],
+                "domaines": c["sending_domains"] or [], "fournisseur": fournisseurs.nom()}
     essai = sweego.envoyer_un(destinataire="destinataire@example.com", subject=c["subject"] or "",
                               html_str="<p>…</p>" if c["html_storage_key"] else "", texte="…",
                               expediteur={**exp, "_corps_seulement": True},
@@ -997,15 +1234,17 @@ async def clics_envoyer(campaign_id: str, request: Request):
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", dest):
         raise HTTPException(status_code=422, detail="adresse invalide")
     lien = (f"{desinscription.BASE_PUBLIQUE}/api/public/mass-mailing/export?t="
-            f"{clics.jeton_export(campaign_id, bool(b.get('robots')))}")
+            f"{clics.jeton_export(campaign_id, bool(b.get('robots')))}{desinscription.param_espace()}")
     exp = envoi.expediteur(c, envoi.profil_defaut())
     html = (f"<p>Bonjour,</p><p>L'export des clics de la campagne « {c['internal_name']} » est prêt.</p>"
             f'<p><a href="{lien}">Télécharger le fichier (CSV)</a></p>'
             "<p>Le lien est valable 7 jours. Seuls les clics humains sont inclus"
             + (", robots compris avec la raison de leur exclusion" if b.get("robots") else "") + ".</p>")
-    r = sweego.envoyer_un(destinataire=dest, subject=f"Export des clics — {c['internal_name']}",
+    r = fournisseurs.module().envoyer_un(destinataire=dest, subject=f"Export des clics — {c['internal_name']}",
                           html_str=html, texte=f"Export des clics : {lien} (valable 7 jours)",
-                          expediteur={**exp, "campaign_type": "market"}, campagne="mm-export", tags=["mm-export"])
+                          expediteur={**exp, "campaign_type": "transac",
+                                      "idempotence": f"mm-export:{campaign_id}:{secrets.token_hex(6)}"},
+                          campagne="mm-export", tags=["mm-export"])
     if not r.get("ok"):
         raise HTTPException(status_code=502, detail=r.get("erreur"))
     _audit(campaign_id, acteur, "export.clicks_sent", f"Lien d'export des clics envoyé à {adresses.masquer(dest)}")
@@ -1024,8 +1263,21 @@ def _hetrix(fn, *args):
 
 @router.get("/stats/rebonds")
 def stats_rebonds(request: Request):
-    """Soft / hard bounces (jobs/rebonds.py) : Mass Email, tout le compte Sweego par émetteur, liste noire globale."""
+    """Soft / hard bounces (jobs/rebonds.py) : Mass Email, tout le compte Sweego par émetteur, liste noire globale.
+    Espace client (Resend/SES) : SES rebonds à lui, lus sur ses destinataires (webhook) — jamais Sweego."""
     _superadmin(request)
+    if fournisseurs.nom() != "sweego":
+        r = pg.ligne("""SELECT count(*) FILTER (WHERE submitted_at IS NOT NULL) AS envoyes,
+                               count(*) FILTER (WHERE bounced_at IS NOT NULL AND (bounce_type ILIKE 'permanent%%'
+                                                 OR bounce_type ILIKE '%%hard%%' OR bounce_type ILIKE 'email.suppressed%%')) AS hard,
+                               count(*) FILTER (WHERE bounced_at IS NOT NULL AND bounce_type ILIKE 'temporary%%') AS soft
+                          FROM recipients""") or {}
+        liste = {x["reason"]: x["n"] for x in pg.lignes(
+            "SELECT reason, count(*) n FROM suppressions WHERE scope = 'global' GROUP BY 1")}
+        return {"mass_email": {"hard": r.get("hard") or 0, "soft": r.get("soft") or 0, "expediteur": 0,
+                               "envoyes": r.get("envoyes") or 0},
+                "compte_sweego": {}, "liste_noire": {"total": sum(liste.values()), **liste},
+                "maj": pg.valeur("SELECT max(received_at) FROM webhook_events"), "fournisseur": fournisseurs.nom()}
     from jobs import rebonds
     par = pg.lignes("""SELECT origine, famille, count(DISTINCT email_hash) AS n FROM rebonds
                         WHERE famille <> 'technique' GROUP BY 1, 2""")
@@ -1100,14 +1352,15 @@ def capacite_decisions(request: Request, cle: str = "", limite: int = 20):
 
 @router.get("/surveillance")
 def surveillance(request: Request):
-    _superadmin(request)
+    _superadmin(request)          # lecture : chaque espace voit SES moniteurs (SaaS, 13/10)
     from infra import hetrix
-    return _hetrix(hetrix.resume)
+    fiche = fournisseurs.client_courant()
+    return _hetrix(hetrix.resume_espace, fiche["slug"] if fiche else None, fiche["fournisseur"] if fiche else "sweego")
 
 
 @router.get("/surveillance/uptime/{monitor_id}")
 def surveillance_detail(monitor_id: str, request: Request):
-    _superadmin(request)
+    _plateforme(request)
     from infra import hetrix
     if not re.fullmatch(r"[A-Za-z0-9]{8,64}", monitor_id):
         raise HTTPException(status_code=422, detail="identifiant de moniteur invalide")
@@ -1127,7 +1380,7 @@ def _corps_site(b: dict) -> tuple[str, str, str, str]:
 
 @router.post("/surveillance/uptime")
 async def surveillance_ajouter(request: Request):
-    acteur = _superadmin(request)
+    acteur = _plateforme(request)
     from infra import hetrix
     nom, url, mot, codes = _corps_site(await request.json())
     r = _hetrix(hetrix.ajouter_site, nom, url, mot, codes)
@@ -1137,7 +1390,7 @@ async def surveillance_ajouter(request: Request):
 
 @router.put("/surveillance/uptime/{monitor_id}")
 async def surveillance_modifier(monitor_id: str, request: Request):
-    acteur = _superadmin(request)
+    acteur = _plateforme(request)
     from infra import hetrix
     nom, url, mot, codes = _corps_site(await request.json())
     r = _hetrix(hetrix.modifier_site, monitor_id, nom, url, mot, codes)
@@ -1147,7 +1400,7 @@ async def surveillance_modifier(monitor_id: str, request: Request):
 
 @router.delete("/surveillance/uptime/{monitor_id}")
 def surveillance_supprimer(monitor_id: str, request: Request):
-    acteur = _superadmin(request)
+    acteur = _plateforme(request)
     from infra import hetrix
     r = _hetrix(hetrix.supprimer_uptime, monitor_id)
     _audit_global(acteur, "surveillance.suppression", f"Moniteur {monitor_id} supprimé")
@@ -1156,7 +1409,7 @@ def surveillance_supprimer(monitor_id: str, request: Request):
 
 @router.post("/surveillance/blacklist")
 async def surveillance_blacklist_ajouter(request: Request):
-    acteur = _superadmin(request)
+    acteur = _plateforme(request)
     from infra import hetrix
     b = await request.json()
     cible = (b.get("cible") or "").strip().lower()
@@ -1169,7 +1422,7 @@ async def surveillance_blacklist_ajouter(request: Request):
 
 @router.delete("/surveillance/blacklist/{cible}")
 def surveillance_blacklist_supprimer(cible: str, request: Request):
-    acteur = _superadmin(request)
+    acteur = _plateforme(request)
     from infra import hetrix
     r = _hetrix(hetrix.supprimer_blacklist, cible)
     _audit_global(acteur, "surveillance.blacklist", f"Surveillance liste noire retirée : {cible}")
@@ -1248,7 +1501,7 @@ def regles_domaines(request: Request):
 async def maj_regles_domaines(request: Request):
     """Reclasse un domaine : {"domaine": "x.fr", "classe": "grand_public"|"entreprise"|null}
     (null = retour à la règle automatique). Si `campaign_id` est donné, sa cible est réévaluée."""
-    acteur = _superadmin(request)
+    acteur = _plateforme(request)
     b = await request.json()
     d = (b.get("domaine") or "").strip().lower()
     if not re.fullmatch(r"[a-z0-9.-]+\.[a-z0-9-]{2,}", d):
@@ -1280,7 +1533,7 @@ def regles_clics(request: Request):
 
 @router.put("/reglages/clics")
 async def maj_regles_clics(request: Request):
-    acteur = _superadmin(request)
+    acteur = _plateforme(request)
     b = await request.json()
     actuelles = clics.regles()
     for k in ("piege_actif", "proxy_sweego", "user_agent_vide"):
@@ -1377,7 +1630,7 @@ async def corriger_html(campaign_id: str, request: Request):
     _superadmin(request)
     _campagne(campaign_id)
     b = await request.json()
-    if b.get("action") not in ("liens_vides", "mots_spam", "texte_cache"):
+    if b.get("action") not in ("liens_vides", "mots_spam", "texte_cache", "variables"):
         raise HTTPException(status_code=422, detail="action inconnue")
     html, info = controle_html.corriger(b.get("html") or "", b["action"], b.get("params") or {})
     return {"html": html, "info": info}
@@ -1391,11 +1644,30 @@ async def maj_profil_expediteur(request: Request):
     adresse = (b.get("adresse_postale") or "").strip()[:300]
     if len(adresse) < 10:
         raise HTTPException(status_code=422, detail="adresse postale trop courte")
+    raison = (b.get("raison_sociale") or "").strip()[:200] or None
     p = envoi.profil_defaut()
+    fiche = fournisseurs.client_courant()
+    if not p and fiche:
+        # Espace client sans profil (13/10 : la correction « adresse » était refusée chez Zylio) :
+        # on crée le profil par défaut à partir de son 1er expéditeur, sinon de son domaine.
+        e1 = pg.ligne("SELECT adresse, nom_affiche, reply_to FROM expediteurs WHERE actif ORDER BY created_at LIMIT 1")
+        dom = pg.valeur("SELECT domaine FROM domaines_envoi ORDER BY created_at LIMIT 1")
+        de = (e1 or {}).get("adresse") or (f"hello@{dom}" if dom else None)
+        if not de:
+            raise HTTPException(status_code=409, detail="connectez d'abord un domaine d'envoi (onglet Domaine d'envoi)")
+        p = pg.ligne("""INSERT INTO sender_profiles (name, from_name, from_email, reply_to, sending_domain, is_default)
+                        VALUES (%(n)s, %(n)s, %(f)s, %(r)s, %(d)s, true) RETURNING *""",
+                     {"n": (e1 or {}).get("nom_affiche") or fiche["nom"], "f": de,
+                      "r": (e1 or {}).get("reply_to") or fiche.get("reply_to"), "d": de.split("@")[1]})
     if not p:
         raise HTTPException(status_code=409, detail="aucun profil expéditeur par défaut")
     pg.ecrire("""UPDATE sender_profiles SET raison_sociale = %(r)s, adresse_postale = %(a)s, updated_at = now()
-                  WHERE id = %(i)s""", {"r": (b.get("raison_sociale") or "").strip()[:200] or None, "a": adresse, "i": p["id"]})
+                  WHERE id = %(i)s""", {"r": raison, "a": adresse, "i": p["id"]})
+    if fiche:
+        # Gardée aussi sur la fiche du client : elle servira à ses prochains profils et analyses.
+        with pg.espace(pg.SCHEMA):
+            pg.ecrire("""UPDATE clients SET adresse_postale = %(a)s, raison_sociale = COALESCE(%(r)s, raison_sociale)
+                          WHERE id = %(i)s""", {"a": adresse, "r": raison, "i": fiche["id"]})
     return {"ok": True, "par": acteur}
 
 
@@ -1593,8 +1865,9 @@ async def repondre_rappel(request: Request):
         profil = pg.ligne("SELECT * FROM sender_profiles WHERE id = %(p)s", {"p": c["sender_profile_id"]}) \
             if c.get("sender_profile_id") else envoi.profil_defaut()
         exp = envoi.expediteur(c, profil)
-        r = sweego.envoyer_un(destinataire=resp, subject=objet, html_str=h, texte=txt,
-                              expediteur={**exp, "campaign_type": "transac", "reply_to": None},
+        r = fournisseurs.module().envoyer_un(destinataire=resp, subject=objet, html_str=h, texte=txt,
+                              expediteur={**exp, "campaign_type": "transac", "reply_to": None,
+                                          "idempotence": f"mm-rappel:{rid_ligne}:{secrets.token_hex(4)}"},
                               campagne="mm-rappel", tags=["mm-rappel"]) if exp else {"ok": False, "erreur": "expéditeur non configuré"}
         pg.ecrire("""UPDATE rappels SET notifie_a = %(a)s, notifie_at = CASE WHEN %(ok)s THEN now() END,
                                         notification_erreur = %(err)s WHERE id = %(i)s""",

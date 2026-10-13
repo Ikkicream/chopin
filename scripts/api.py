@@ -424,26 +424,13 @@ _CREDITS_CACHE = {"ts": 0.0, "data": None}
 
 
 def _credits_fournisseurs() -> dict:
-    """Ce qu'il reste chez les deux fournisseurs de collecte.
-
-    Les deux ne se racontent pas pareil, et la barre ne doit pas faire semblant du
-    contraire :
-
-    - Serper expose un solde en direct, et on journalise chaque appel — on peut donc
-      dire le solde ET le rythme auquel il descend. Un solde sans rythme ne dit rien :
-      4 994 crédits, c'est six mois si Basile porte la collecte, deux jours s'il tombe.
-    - Basile n'expose RIEN. Son API n'a aucune route de quota (cf. docs/basile-api.md
-      §3) : on apprend qu'il est à sec quand il répond 402, pas avant. On affiche donc
-      un état, pas un chiffre inventé — et la date de retour, qui elle est connue :
-      le quota mensuel du plan `api` repart le 1er du mois à 00 h 00 UTC.
-    """
+    """Ce qu'il reste chez Serper, seul fournisseur de collecte depuis le retrait de
+    Basile (13/10) : le solde en direct ET le rythme auquel il descend."""
     import time as _t
     from datetime import datetime, timezone
 
     out = {"serper": {"solde": None, "ok": False, "conso_jour": None,
-                      "conso_24h": None, "jours_restants": None},
-           "basile": {"bloque": False, "http": None, "depuis": None,
-                      "quota_mensuel": 250000, "reset_le": None}}
+                      "conso_24h": None, "jours_restants": None}}
 
     # ── Serper : solde live + rythme de consommation ──────────────────────────
     try:
@@ -484,33 +471,6 @@ def _credits_fournisseurs() -> dict:
     except Exception:  # noqa: BLE001
         pass
 
-    # ── Basile : un état, et la date de retour du quota ───────────────────────
-    # Même règle de fraîcheur que `alertes.py` : personne n'efface `fournisseur_bloque`,
-    # il vit dans le statut du dernier run. Passé six heures sans être réécrit, c'est un
-    # fossile — sinon la barre annoncerait « Basile épuisé » jusqu'à la fin des temps,
-    # y compris après le 1er du mois quand le quota est revenu.
-    try:
-        _scripts_dans_le_chemin()
-        import autoscrape_backend as _asb
-        for site in ("lcr", "mkd"):
-            fb = ((_asb.read_status(site) or {}).get("fournisseur_bloque") or {})
-            if not fb or fb.get("source") != "basile":
-                continue
-            quand = fb.get("quand")
-            try:
-                age_h = (datetime.now(timezone.utc)
-                         - datetime.fromisoformat(str(quand))).total_seconds() / 3600
-            except Exception:  # noqa: BLE001
-                continue
-            if age_h <= 6:
-                out["basile"].update(bloque=True, http=fb.get("http"), depuis=quand)
-                break
-    except Exception:  # noqa: BLE001
-        pass
-
-    maintenant = datetime.now(timezone.utc)
-    an, mois = (maintenant.year + 1, 1) if maintenant.month == 12 else (maintenant.year, maintenant.month + 1)
-    out["basile"]["reset_le"] = datetime(an, mois, 1, tzinfo=timezone.utc).isoformat()
     return out
 
 @app.get("/api/admin/superadmin-bar")
@@ -4650,36 +4610,6 @@ def get_marketing_overview(site: str):
     return out
 
 
-@app.get("/api/basile/usage")
-def get_basile_usage():
-    """Conso Basile du mois (contacts collectés via le connecteur Basile, source de vérité =
-    pool contacts.duckdb primary_source='basile') vs forfait plan API (250 000/mois).
-    Basile n'expose aucune API de solde/quota → décompte local, comme Serper."""
-    try:
-        import duckdb as _dd
-        month = datetime.now(timezone.utc).strftime("%Y-%m")
-        used = 0
-        try:
-            c = _pool_conn()
-            r = c.execute(
-                "SELECT COUNT(*) FROM contacts WHERE primary_source = 'basile' "
-                + ("AND to_char(created_at, 'YYYY-MM') = ?" if _pool_pg_api()
-                   else "AND strftime(created_at, '%Y-%m') = ?"), [month]).fetchone()
-            used = int(r[0] or 0)
-            c.close()
-        except Exception:
-            used = 0
-        plan_total = 250000  # plan API Basile (export/mois). Cf. docs/basile-api.md §10.
-        configured = bool(os.environ.get("BASILE_KEY"))
-        if not configured and ENV_FILE.exists():
-            configured = any(l.strip().startswith("BASILE_KEY=") and l.split("=", 1)[1].strip(" '\"")
-                             for l in ENV_FILE.read_text().splitlines())
-        return {"configured": configured, "used_month": used, "plan_total": plan_total,
-                "month": month, "fetched_at": datetime.now(timezone.utc).isoformat()}
-    except Exception as e:
-        return {"error": str(e), "configured": False}
-
-
 # ── Prospects scraping (Serper.dev) ───────────────────────────────────────────
 
 @app.post("/api/sites/{site}/prospects/scrape")
@@ -8688,7 +8618,7 @@ async def api_autoscrape_start(site: str, request: Request):
             "current_city": None, "examined": 0, "valid": 0, "rejected": 0, "errors": 0,
             "kept_total": 0, "valid_serper": 0, "valid_basile": 0,
             "target_contacts": target_contacts, "serper_available": None,
-            "basile_active": True, "blocked": False, "stopped": False,
+            "basile_active": False, "blocked": False, "stopped": False,
             "started_at": None, "message": f"{asb.PENDING_NOTE} · {why}",
         })
         return {"ok": True, "scheduled": True, "site": site,
@@ -8708,7 +8638,7 @@ async def api_autoscrape_start(site: str, request: Request):
         "depts_total": 0, "depts_done": 0, "cities_total": 0, "cities_done": 0, "current_city": None,
         "examined": 0, "valid": 0, "rejected": 0, "errors": 0, "kept_total": 0,
         "valid_serper": 0, "valid_basile": 0, "target_contacts": target_contacts,
-        "serper_available": None, "basile_active": True, "blocked": False, "stopped": False,
+        "serper_available": None, "basile_active": False, "blocked": False, "stopped": False,
         "started_at": _tm.time(), "message": None,
     })
     try:
@@ -8925,7 +8855,7 @@ async def api_autoscrape_resume(site: str, request: Request):
         "examined": 0, "valid": int(prog.get("valid") or 0), "rejected": 0, "errors": 0,
         "kept_total": 0, "valid_serper": 0, "valid_basile": 0,
         "target_contacts": int(prog.get("target_contacts") or 0),
-        "serper_available": None, "basile_active": True, "blocked": False, "stopped": False,
+        "serper_available": None, "basile_active": False, "blocked": False, "stopped": False,
         "started_at": _tm.time(), "message": "Reprise du run arrêté…",
     })
     log_f = open(str(BASE_DIR / "logs" / f"autoscrape-{site}.log"), "a")

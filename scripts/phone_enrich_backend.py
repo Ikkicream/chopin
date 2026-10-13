@@ -1,4 +1,6 @@
-"""phone_enrich_backend.py — enrichit le téléphone d'un cliqueur (waterfall Basile → Emelia).
+"""phone_enrich_backend.py — HORS SERVICE depuis le 13/10 (Basile retiré) ; voir enrich_phone.
+
+Ancien fonctionnement (waterfall Basile → Emelia) :
 
 Déclenché quand un contact passe `prm` via un clic Sweego (cf. /api/sweego/webhook).
 Best-effort, asynchrone (lancé en thread détaché par le récepteur webhook) :
@@ -121,82 +123,12 @@ def _write_tel(site: str, email: str, phone: str) -> None:
             c.close()
 
 
-def _basile_person(prenom: str, nom: str, societe: str) -> dict:
-    """Best-effort Basile /people/find → {phone, linkedin}."""
-    try:
-        sys.path.insert(0, str(BASE_DIR / "scripts"))
-        import basile_backend as bb
-        filters: dict = {}
-        if prenom:
-            filters["result_first_name"] = {"include": [prenom]}
-        if nom:
-            filters["result_last_name"] = {"include": [nom]}
-        if societe:
-            filters["employer"] = {"include": [societe]}
-        if not filters:
-            return {}
-        res = bb.find("people", filters, limit=5)
-        for lead in (res.get("leads") or []):
-            d = lead.get("data") or {}
-            linkedin = bb._first(d, "profile_url", "linkedin_url", "current_company_profile_url")
-            phone = bb._first(d, "phone", "phone_number", "tel")
-            if linkedin or phone:
-                return {"phone": phone or "", "linkedin": linkedin or ""}
-        return {}
-    except Exception as e:  # noqa: BLE001
-        _log(f"basile err: {e}")
-        return {}
-
-
-def _emelia_phone(linkedin: str) -> str:
-    try:
-        sys.path.insert(0, str(BASE_DIR / "scripts"))
-        import basile_backend as bb
-        res = bb.emelia_find_phone(linkedin)
-        return ((res or {}).get("value") or "").strip()
-    except Exception as e:  # noqa: BLE001
-        _log(f"emelia err: {e}")
-        return ""
-
-
 def enrich_phone(site: str, email: str) -> dict:
-    """Waterfall Basile → Emelia pour trouver le tél d'un cliqueur. Idempotent (dédup)."""
-    email = (email or "").strip().lower()
-    if not email or "@" not in email:
-        return {"ok": False, "reason": "no_email"}
-
-    contact = _pool_contact(email)
-    if not contact:
-        _record_attempt(email, False, "", "no_contact")
-        return {"ok": False, "reason": "contact_absent_du_pool"}
-    if contact["tel"]:
-        return {"ok": True, "phone": contact["tel"], "source": "existing", "skipped": True}
-
-    prev = _already_attempted(email)
-    if prev is not None:
-        return {"ok": True, "phone": prev[1], "found": bool(prev[0]),
-                "source": "cached_attempt", "skipped": True}
-
-    prenom, nom, societe = contact["prenom"], contact["nom"], contact["societe"]
-    if not (nom and societe):
-        _record_attempt(email, False, "", "insufficient_info")
-        return {"ok": False, "reason": "infos_insuffisantes (nom+société requis)"}
-
-    b = _basile_person(prenom, nom, societe)
-    phone = (b.get("phone") or "").strip()
-    source = "basile"
-    if not phone and b.get("linkedin"):
-        phone = _emelia_phone(b["linkedin"])
-        source = "emelia"
-
-    found = bool(phone)
-    _record_attempt(email, found, phone, source if found else "none")
-    if found:
-        _write_tel(site, email, phone)
-        _log(f"{email} -> {phone} (via {source})")
-    else:
-        _log(f"{email} -> aucun numéro (basile linkedin={bool(b.get('linkedin'))})")
-    return {"ok": True, "found": found, "phone": phone, "source": source if found else None}
+    """Trouvait le tél d'un cliqueur (Basile → Emelia). HORS SERVICE depuis le 13/10 :
+    Basile est retiré et Emelia ne cherche un numéro qu'à partir d'un LinkedIn que Basile
+    fournissait. On ne note AUCUNE tentative, pour pouvoir rejouer ces cliqueurs le jour
+    où un autre fournisseur sera branché."""
+    return {"ok": False, "reason": "enrichissement_telephone_desactive"}
 
 
 if __name__ == "__main__":

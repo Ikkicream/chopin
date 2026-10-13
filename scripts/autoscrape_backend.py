@@ -532,22 +532,10 @@ def run_autoscrape(site: str, sectors, region: str | None = None, dept: str | No
     from workflow_geo import metropole_cities as list_cities
     import god_mode_agents as agents
     import god_mode_backend as gm
-    import basile_backend as bb
 
-    # Repart d'un état "non bloqué" pour les deux sources.
+    # Repart d'un état "non bloqué".
     agents.SERPER_BLOCKED_STATUS = None
-    bb.BASILE_BLOCKED_STATUS = None
-    # Basile n'est PLUS une source de collecte (Camille, 06/10) : il parcourait le registre
-    # du département et rejetait tout ce qui n'avait pas d'email — 371 « rejetés » pour
-    # 0 gardé sur le dept 53, en brûlant du quota. L'ordre voulu : Serper trouve
-    # l'entreprise ET vérifie qu'elle a un email ; Basile ne fait qu'ENRICHIR ensuite.
-    # `AUTOSCRAPE_BASILE_SOURCE=1` dans .env rétablit l'ancien comportement.
-    basile_available = bool(bb.BASILE_KEY) and _env("AUTOSCRAPE_BASILE_SOURCE") == "1"
-    # Basile peut tomber sans dire « blocked » : un 5xx ou une coupure réseau répétée
-    # renvoie "error", et la collecte le rappelait alors pour chaque ville restante. Trois
-    # échecs d'affilée valent un refus — on le déclare mort pour ce run plutôt que de le
-    # sonner cinquante fois.
-    basile_echecs = 0
+    # Basile retiré du projet le 13/10 (Camille) : Serper est l'unique source.
 
     # Butoirs de nuit, appliqués ici pour être valables quel que soit l'appelant (le
     # veilleur relançait `--resume` avec le garde-temps de 6 h par défaut : un run repris
@@ -594,7 +582,7 @@ def run_autoscrape(site: str, sectors, region: str | None = None, dept: str | No
         "valid_serper": 0, "valid_basile": 0,
         "target_contacts": target_contacts,
         "serper_available": serper_available(),
-        "basile_active": basile_available,
+        "basile_active": False,
         "status": "running", "blocked": False, "stopped": False,
         "started_at": time.time(), "message": None,
     }
@@ -700,8 +688,8 @@ def run_autoscrape(site: str, sectors, region: str | None = None, dept: str | No
     for d in todo_depts:
         if should_stop and should_stop():
             cum["stopped"] = True; cum["status"] = "stopped"; break
-        # Si Serper ET Basile sont tous les deux bloqués/indisponibles → arrêt
-        if serper_blocked() and not basile_available:
+        # Serper bloqué → arrêt
+        if serper_blocked():
             break
         if target_reached():
             break
@@ -716,18 +704,12 @@ def run_autoscrape(site: str, sectors, region: str | None = None, dept: str | No
         skip_cities = set(city_progress["done"])
         cum["cities_done"] += len(skip_cities & set(dept_cities[dcode]))
 
-        # Basile ne travaille plus ville par ville mais par DÉPARTEMENT : un seul appel
-        # par secteur et par dept, qui voit tout le département au lieu des cinq villes de
-        # plus de 10 000 habitants. Mesuré sur la Gironde : 3 089 sociétés vues contre
-        # 1 144 — 63 % de l'univers était invisible.
-        seen_basile_depts: set[str] = set()
         for city in dept_cities[dcode]:
             if city in skip_cities:
                 continue
             if should_stop and should_stop():
                 cum["stopped"] = True; cum["status"] = "stopped"; break
-            # Ne stoppe sur Serper seul que si Basile aussi indisponible
-            if serper_blocked() and not basile_available:
+            if serper_blocked():
                 break
             if target_reached():
                 break
@@ -749,65 +731,10 @@ def run_autoscrape(site: str, sectors, region: str | None = None, dept: str | No
             for sector in sectors:
                 if should_stop and should_stop() or target_reached():
                     break
-                if serper_blocked() and not basile_available:
+                if serper_blocked():
                     break
 
-                # ── Source 1 : Basile d'abord (forfait large, zéro crédit Serper) ─
-                if basile_available and not target_reached():
-                    # Un seul appel par secteur × département. La boucle reste sur les
-                    # villes pour Serper, qui lui travaille bien ville par ville.
-                    basile_dept_key = f"{sector}:{dcode}"
-                    if basile_dept_key in seen_basile_depts:
-                        pass  # ce département est déjà passé pour ce secteur
-                    else:
-                        seen_basile_depts.add(basile_dept_key)
-                        cum["current_detail"] = f"{sector} · Basile dept {dcode}"
-                        emit()
-                        # La cible Basile porte sur tout le département : elle n'a plus à
-                        # être taillée pour une ville. On lui laisse ce qui reste à faire.
-                        remaining = (max(1, target_contacts - cum["valid"])
-                                     if target_contacts else per_city * 5)
-                        _base_vb = cum["valid_basile"]
-
-                        def _suivi_basile(p, _b=_base_vb):
-                            # Progression en direct (01/10) : l'écran voyait 0 pendant tout l'appel.
-                            cum["valid"] = cum["valid_serper"] + _b + int(p.get("valid") or 0)
-                            cum["kept_total"] = cum["valid"]
-                            cum["current_detail"] = f"{sector} · Basile dept {dcode} · {int(p.get('valid') or 0)} gardés"
-                            emit()
-                        try:
-                            rb = bb.run_sector_for_dept(
-                                site, sector, dcode, region_code=region,
-                                target=remaining, dry_run=False, progress_cb=_suivi_basile,
-                            )
-                            cum["valid_basile"] += rb.get("valid", 0)
-                            cum["rejected"] += rb.get("rejected", 0)
-                            cum["duplicates"] += rb.get("duplicates", 0)
-                            cum["errors"] += rb.get("errors", 0)
-                            cum["valid"] = cum["valid_serper"] + cum["valid_basile"]
-                            cum["kept_total"] = cum["valid"]
-                            if rb.get("status") == "blocked":
-                                basile_available = False
-                            elif rb.get("status") == "error":
-                                basile_echecs += 1
-                            else:
-                                basile_echecs = 0
-                        except Exception:
-                            cum["errors"] += 1
-                            basile_echecs += 1
-                        if basile_echecs >= 3:
-                            basile_available = False
-                        emit()
-
-                # ── Source 2 : Serper, en complément ─────────────────────────
-                # Serper passe APRÈS Basile depuis le 2026-08-20. Mesuré sur août :
-                # 7 crédits Serper par contact gardé, pour un forfait de 10 000/mois —
-                # soit 1 400 contacts par mois au maximum. Basile, lui, ne consomme
-                # AUCUN crédit Serper (vérifié : sa recherche passe par sa propre API,
-                # et son repli email lit directement la page contact du site) et son
-                # forfait est de 250 000 exports par mois. Faire passer Serper en
-                # premier, c'était dépenser la ressource rare avant la ressource
-                # abondante.
+                # ── Serper : seule source de collecte (Basile retiré le 13/10) ──
                 if serper_utilisable() and not target_reached():
                     _base_ex, _base_va = cum["examined"], cum["valid_serper"]
                     def _hb(c, sec, ex, va):
@@ -836,7 +763,7 @@ def run_autoscrape(site: str, sectors, region: str | None = None, dept: str | No
                     cum["kept_total"] = cum["valid"]
                     emit()
 
-            if not (serper_blocked() and not basile_available) and not (should_stop and should_stop()) and not target_reached():
+            if not serper_blocked() and not (should_stop and should_stop()) and not target_reached():
                 cum["cities_done"] += 1
                 city_progress["done"].append(city)
                 persist_progress()  # reprise intra-dept : la ville ne sera pas re-scannée
@@ -850,7 +777,7 @@ def run_autoscrape(site: str, sectors, region: str | None = None, dept: str | No
 
         # Si on est sorti de la ville-loop sur blocage total ou cible atteinte ou stop,
         # on ne marque pas ce département comme fini (sauf cible atteinte = run complet).
-        if (serper_blocked() and not basile_available) or cum["stopped"] or cum["status"] == "timeout":
+        if serper_blocked() or cum["stopped"] or cum["status"] == "timeout":
             break
         if target_reached():
             break
@@ -866,29 +793,20 @@ def run_autoscrape(site: str, sectors, region: str | None = None, dept: str | No
     if target_contacts > 0 and cum["valid"] >= target_contacts and cum["status"] == "running":
         cum["status"] = "done"
         cum["message"] = (f"Cible {target_contacts} contacts atteinte — {cum['valid']} gardés "
-                          f"(Serper {cum['valid_serper']} + Basile {cum['valid_basile']}).")
+                          f"(Serper).")
         notify_telegram(
             f"✅ *Autoscrape {site.upper()}* — Cible {target_contacts} atteinte · "
-            f"{cum['valid']} contacts · Serper {cum['valid_serper']} + Basile {cum['valid_basile']}."
+            f"{cum['valid']} contacts."
         )
-    elif blk and not basile_available:
+    elif blk:
         cum["blocked"] = True
         cum["status"] = "blocked_serper"
-        cum["message"] = (f"Serper stoppé (HTTP {blk}) et Basile indisponible. {cum['valid']} gardés. "
+        cum["message"] = (f"Serper stoppé (HTTP {blk}). {cum['valid']} gardés. "
                           f"Reprise automatique chaque jour jusqu'à passage Serper.")
         notify_telegram(
-            f"⛔ *Autoscrape {site.upper()}* stoppé Serper+Basile (HTTP {blk}).\n"
+            f"⛔ *Autoscrape {site.upper()}* stoppé : Serper bloqué (HTTP {blk}).\n"
             f"{scope_label} · {sector_label} · {cum['valid']} gardés · "
             f"{cum['depts_done']}/{cum['depts_total']} dépts finis. Retry quotidien actif."
-        )
-    elif blk and basile_available:
-        # Serper bloqué mais Basile a pu continuer jusqu'à épuisement géo
-        cum["status"] = "done"
-        cum["message"] = (f"Serper stoppé (HTTP {blk}) — Basile a complété. {cum['valid']} gardés "
-                          f"(Serper {cum['valid_serper']} + Basile {cum['valid_basile']}).")
-        notify_telegram(
-            f"✅ *Autoscrape {site.upper()}* — Serper bloqué, Basile relayé. "
-            f"{cum['valid']} contacts · {scope_label}."
         )
     elif cum["stopped"]:
         cum["message"] = f"Arrêt manuel — {cum['valid']} gardés."
@@ -898,20 +816,8 @@ def run_autoscrape(site: str, sectors, region: str | None = None, dept: str | No
         cum["status"] = "done"
         cum["message"] = (f"{scope_label} finie — {cum['valid']} contacts gardés "
                           f"({cum['depts_done']}/{cum['depts_total']} dépts · "
-                          f"Serper {cum['valid_serper']} + Basile {cum['valid_basile']}).")
+                          f"Serper {cum['valid_serper']}).")
         notify_telegram(f"✅ *Autoscrape {site.upper()}* — {scope_label} finie · {cum['valid']} gardés.")
-
-    # Un refus de quota Basile n'arrête pas le run — Serper prend le relais — mais il doit
-    # se VOIR. Le 2026-08-28, Basile a atteint son plafond mensuel à 3 h 38 ; les quinze
-    # passes suivantes ont fini « done » avec zéro contact et aucune alerte n'est partie,
-    # parce que `blocked` ne se lève que si les DEUX sources sont muettes. Une seule source
-    # tombée, c'est déjà une panne de collecte : on l'écrit ici, `alertes` le lit.
-    if bool(bb.BASILE_KEY) and not basile_available:
-        cum["fournisseur_bloque"] = {
-            "source": "basile",
-            "http": bb.BASILE_BLOCKED_STATUS,
-            "quand": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        }
 
     cum["serper_available"] = serper_available()
     cum["scrape_finished_at"] = time.time()
@@ -1054,17 +960,15 @@ def daily_retry(site: str) -> dict:
         else:
             return {"ok": True, "skipped": f"statut '{prog.get('status')}' — rien à reprendre"}
 
-    # Test : un appel Serper bon marché. S'il est encore refusé → Basile peut quand
-    # même reprendre SEUL (sinon un Serper mort gèlerait toute l'acquisition).
+    # Test : un appel Serper bon marché. S'il est encore refusé → on attend demain.
     sys.path.insert(0, str(BASE_DIR / "scripts"))
     import god_mode_agents as agents
-    import basile_backend as bb
     agents.SERPER_BLOCKED_STATUS = None
     try:
         agents.serper_places("restaurant Paris", location="Paris, France", num=1, site_code=site)
     except Exception:
         pass
-    if getattr(agents, "SERPER_BLOCKED_STATUS", None) and not bb.BASILE_KEY:
+    if getattr(agents, "SERPER_BLOCKED_STATUS", None):
         return {"ok": True, "still_blocked": True,
                 "status": agents.SERPER_BLOCKED_STATUS, "region": prog.get("region")}
 
