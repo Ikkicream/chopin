@@ -78,6 +78,9 @@ def ajouter_piege(html: str, recipient_id: int) -> str:
     technologie Cheffer ». Remplace l'ancien lien invisible de 1 px (contenu caché = mauvais pour
     la délivrabilité). Un humain ne clique presque jamais dessus ; un scanner qui suit tous les
     liens, si. Il mène à la page de préférences (/p : opt-down, pièges anti-robot)."""
+    # Espaces clients : jamais de badge « technologie Cheffer » dans leurs mails (Camille, 13/10/2026).
+    if pg.schema_courant() != pg.SCHEMA:
+        return html
     lien = (f'<div style="margin:18px 0 6px;text-align:center;font-family:Arial,sans-serif;font-size:11px;'
             f'line-height:1.4;color:#9a9aa3"><a href="{url_piege(recipient_id)}" '
             'style="color:#9a9aa3;text-decoration:none">&#9993;&nbsp;Email envoyé par la technologie '
@@ -87,6 +90,8 @@ def ajouter_piege(html: str, recipient_id: int) -> str:
 
 
 def texte_piege(recipient_id: int) -> str:
+    if pg.schema_courant() != pg.SCHEMA:
+        return ""          # espace client : pas de badge, ni en HTML ni en version texte
     return f"\n{BADGE_TEXTE} : {url_piege(recipient_id)}\n"
 
 

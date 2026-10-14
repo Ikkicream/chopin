@@ -64,7 +64,10 @@ def connecter(domaine: str, zone: str | None = None, region: str = "eu-west-1") 
         brut = mod.lire_domaine(existant["id"])
     else:
         brut = mod.creer_domaine(domaine, region=region, return_path="send")
-    mod.regler_suivi(brut["id"], ouvertures=True, clics=False)   # nos clics sont suivis par Mass Email
+    # Suivi des ouvertures : AVANT de lire le plan DNS, pour que l'enregistrement « Tracking »
+    # (CNAME links.<domaine>) en fasse partie. Nos clics restent suivis par Mass Email.
+    suivi = mod.regler_suivi(brut["id"], ouvertures=True, clics=False)
+    brut = mod.lire_domaine(brut["id"])
     if brut.get("region") not in REGIONS_UE:
         raise ValueError(f"domaine déjà créé chez le fournisseur en région {brut.get('region')} : "
                          "à supprimer et recréer en UE avant tout DNS")
@@ -79,6 +82,9 @@ def connecter(domaine: str, zone: str | None = None, region: str = "eu-west-1") 
                   {"d": domaine, "z": zone, "f": fourn, "fi": brut["id"], "r": brut.get("region"),
                    "e": json.dumps(plan), "s": brut.get("status")})
     _journal(str(row["id"]), "connecter", True, f"{fourn} {brut.get('region')} — {len(plan)} enregistrements à poser")
+    _journal(str(row["id"]), "suivi_ouvertures", bool(suivi.get("demande")),
+             f"suivi des ouvertures {'demandé' if suivi.get('demande') else 'REFUSÉ par le fournisseur'}, "
+             f"sous-domaine {suivi.get('sous_domaine') or '—'} (vérifié avec les DNS)")
     return row
 
 
@@ -125,16 +131,30 @@ def auditer(domaine_id: str, demander_verification: bool = True) -> dict:
         brut = mod.lire_domaine(d["fournisseur_id"])
         statut = brut.get("status")
         par_nom = {r["name"]: r.get("status") for r in brut.get("records") or []}
+        suivi = mod.etat_suivi(brut)
+        if not suivi["sous_domaine"] or not suivi["demande"]:
+            # Domaine connecté avant le 14/10 (ou réglage perdu) : on le pose, son CNAME s'ajoute au plan.
+            suivi = {**mod.etat_suivi(brut), **mod.regler_suivi(d["fournisseur_id"])}
+            brut = mod.lire_domaine(d["fournisseur_id"])
+        # Le plan DNS affiché suit le fournisseur : un enregistrement apparu depuis (ex. Tracking) s'y ajoute.
+        connus = {(x["type"], x["nom"]) for x in d["enregistrements"] or []}
+        nouveaux = [{"type": r["type"], "nom": r["name"], "valeur": r["value"], "priorite": r.get("priority"),
+                     "role": r.get("record"), "requis": True}
+                    for r in brut.get("records") or [] if (r["type"], r["name"]) not in connus]
+        if nouveaux:
+            pg.ecrire("UPDATE domaines_envoi SET enregistrements = enregistrements || %(n)s::jsonb WHERE id = %(i)s",
+                      {"n": json.dumps(nouveaux), "i": domaine_id})
     else:
-        par_nom = {}
+        par_nom, suivi = {}, {"actif": False}
     verifie = statut == "verified"
     etat = "verifie" if (verifie and dns_ok) else ("dns_publie" if dns_ok else "dns_a_poser")
     if d["etat"] in ("pret", "warmup", "en_service") and verifie and dns_ok:
         etat = d["etat"]
     pg.ecrire("""UPDATE domaines_envoi SET audit = %(a)s::jsonb, c_dns_ok = %(ok)s, statut_fournisseur = %(s)s,
                         etat = %(e)s, verifie_at = CASE WHEN %(v)s THEN COALESCE(verifie_at, now()) END,
-                        updated_at = now() WHERE id = %(i)s""",
-              {"a": json.dumps(audit), "ok": dns_ok and verifie, "s": statut, "e": etat, "v": verifie, "i": domaine_id})
+                        c_suivi_ok = %(su)s, updated_at = now() WHERE id = %(i)s""",
+              {"a": json.dumps(audit), "ok": dns_ok and verifie, "s": statut, "e": etat, "v": verifie,
+               "su": bool(suivi.get("actif")), "i": domaine_id})
     if dns_ok and verifie and not d["c_dns_ok"]:
         # Routine (Camille, 13/10) : dès qu'un domaine passe vérifié, sa surveillance HetrixTools
         # est créée par l'API — pas d'étape manuelle. Le bilan horaire la complète si besoin.
@@ -151,7 +171,7 @@ def auditer(domaine_id: str, demander_verification: bool = True) -> dict:
              f"DNS {'OK' if dns_ok else f'{len(erreurs)} erreur(s)'} · {d['fournisseur']} : {statut}",
              {"erreurs": [f["key"] for f in erreurs], "enregistrements": par_nom})
     return {"etat": etat, "dns_ok": dns_ok, "statut_fournisseur": statut, "erreurs": erreurs,
-            "enregistrements": par_nom}
+            "enregistrements": par_nom, "suivi": suivi}
 
 
 # ── 3. Auto-tests ────────────────────────────────────────────────────────────
@@ -253,6 +273,7 @@ CONDITIONS = [
     ("c_desinscription_ok", "Désinscription one-click (RFC 8058) : POST 2xx sans redirection"),
     ("c_postmaster_ok", "Google Postmaster Tools inscrit (confirmé par une personne)"),
     ("c_senderhub_ok", "Yahoo Sender Hub inscrit (confirmé par une personne)"),
+    ("c_suivi_ok", "Suivi des ouvertures actif (sous-domaine de suivi links.… vérifié chez le fournisseur)"),
 ]
 
 
@@ -266,7 +287,7 @@ def bilan(domaine_id: str) -> dict:
     pret = all(c["ok"] for c in conds) and warmup
     if pret and d["etat"] in ("verifie", "pret"):
         pg.ecrire("UPDATE domaines_envoi SET etat = 'warmup', updated_at = now() WHERE id = %(i)s", {"i": domaine_id})
-        _journal(domaine_id, "go_live", True, "six conditions réunies : envoi ouvert, plafonné par le warm-up")
+        _journal(domaine_id, "go_live", True, "toutes les conditions réunies : envoi ouvert, plafonné par le warm-up")
         d = lire(domaine_id)
     return {"domaine": d["domaine"], "etat": d["etat"], "conditions": conds,
             "warmup": [{"adresse": e["adresse"], "plafond_aujourdhui": clients.plafond_du_jour(e),

@@ -68,6 +68,12 @@ def bilan(slug: str, completer_surveillance: bool = True) -> dict:
                 out.append(_c(f"dns:{d['domaine']}", f"DNS de {d['domaine']} (DKIM, Return-Path, DMARC)",
                               "ok" if a["dns_ok"] else "critique",
                               ", ".join(e.get("title", e.get("key", "")) for e in a["erreurs"])[:300]))
+                su = a.get("suivi") or {}
+                out.append(_c(f"suivi:{d['domaine']}", f"Suivi des ouvertures de {d['domaine']}",
+                              "ok" if su.get("actif") else "attention",
+                              "" if su.get("actif") else
+                              ("réglage désactivé chez le fournisseur" if not su.get("demande") else
+                               f"CNAME {su.get('sous_domaine') or 'links'}.{d['domaine']} à publier ou en vérification")))
             except Exception as e:  # noqa: BLE001
                 out.append(_c(f"domaine:{d['domaine']}", f"{d['domaine']}", "attention", f"contrôle impossible : {str(e)[:120]}"))
         # 6-7. Rebonds et plaintes (7 jours)

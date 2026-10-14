@@ -141,6 +141,21 @@ def creer_invitation(identifiant: str, email: str | None = None, client_id: int 
     return jeton
 
 
+def transferer_compte(utilisateur_id: int, identifiant: str, email: str | None, prenom: str | None) -> str:
+    """Remet un compte à quelqu'un d'autre (recette faite avec l'adresse de Camille, puis
+    remise au client, 13/10/2026) : nouvel identifiant/email/prénom, mot de passe et double
+    authentification EFFACÉS, sessions fermées, nouveau lien d'activation (rendu)."""
+    jeton = secrets.token_urlsafe(32)
+    _ecrire("""UPDATE utilisateurs SET identifiant = %(i)s, email = %(e)s, prenom = %(p)s,
+                      mot_de_passe = NULL, totp_secret = NULL, totp_en_attente = NULL, actif = false,
+                      jeton_activation = %(j)s, activation_expire_at = now() + make_interval(hours => %(h)s)
+                WHERE id = %(u)s""",
+            {"i": identifiant.strip().lower(), "e": email or None, "p": (prenom or "").strip()[:60] or None,
+             "j": hashlib.sha256(jeton.encode()).hexdigest(), "h": DUREE_ACTIVATION_H, "u": utilisateur_id})
+    _ecrire("DELETE FROM sessions WHERE utilisateur_id = %(u)s", {"u": utilisateur_id})
+    return jeton
+
+
 def lire_invitation(jeton: str) -> dict | None:
     """L'invitation, avec sa clé TOTP en attente (créée au premier affichage, puis stable)."""
     j = hashlib.sha256((jeton or "").encode()).hexdigest()

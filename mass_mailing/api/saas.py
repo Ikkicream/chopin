@@ -163,6 +163,8 @@ def _etapes_client(c: dict) -> list[dict]:
         E("domaine", f"Domaine d'envoi connecté chez {c['fournisseur'].capitalize()} (région UE)", d and d["c_region_ue"],
           d["domaine"] if d else "aucun domaine", "ouvrir_domaine"),
         E("dns", "DNS publié et domaine vérifié", d and d["c_dns_ok"], (d or {}).get("statut_fournisseur") or "", "ouvrir_domaine"),
+        E("suivi", "Suivi des ouvertures actif (sous-domaine links.… vérifié)", d and d.get("c_suivi_ok"),
+          "" if d and d.get("c_suivi_ok") else "CNAME links.<domaine> à publier, puis « Vérifier »", "ouvrir_domaine"),
         E("tests", "Webhook et désinscription en un clic testés", d and d["c_webhooks_ok"] and d["c_desinscription_ok"], "", "ouvrir_domaine"),
         E("surveillance", "Surveillance HetrixTools (listes noires + disponibilité)", surv.get("complet"),
           ("manque : " + ", ".join(surv.get("manque") or [])) if surv.get("manque") else surv.get("erreur", ""), "surveillance"),
@@ -196,7 +198,9 @@ def resume_espace(request: Request):
     from datetime import date, timedelta
     from infra import sante_compte
     fiche = fournisseurs.client_courant()
-    aujourd_hui = date.today()
+    from datetime import datetime as _dt
+    from zoneinfo import ZoneInfo
+    aujourd_hui = _dt.now(ZoneInfo("Europe/Paris")).date()
     envoyes_jour = pg.valeur("""SELECT count(*) FROM recipients WHERE submitted_at >=
                                  date_trunc('day', now() AT TIME ZONE 'Europe/Paris') AT TIME ZONE 'Europe/Paris'""") or 0
     envoyes_semaine = pg.valeur("SELECT count(*) FROM recipients WHERE submitted_at > now() - interval '7 days'") or 0
@@ -219,7 +223,9 @@ def resume_espace(request: Request):
         jour = clients.plafond_du_jour(e, aujourd_hui)
         semaine = sum(clients.plafond_du_jour(e, aujourd_hui + timedelta(days=i)) for i in range(7))
         courante = next((s for s in semaines if date.fromisoformat(s["du"]) <= aujourd_hui <= date.fromisoformat(s["au"])), None)
-        prochaine = next((s for s in semaines if date.fromisoformat(s["du"]) > aujourd_hui), None)
+        # Prochain palier = prochain jour où le plafond monte (rampe quotidienne de la 1re semaine comprise).
+        prochaine = next(({"du": (aujourd_hui + timedelta(days=i)).isoformat(), "plafond_jour": clients.plafond_du_jour(e, aujourd_hui + timedelta(days=i))}
+                          for i in range(1, 60) if clients.plafond_du_jour(e, aujourd_hui + timedelta(days=i)) > jour), None)
         exps.append({"adresse": e["adresse"], "jour": jour, "semaine": semaine,
                      "semaine_warmup": courante["semaine"] if courante else None, "nb_semaines": len(semaines),
                      "cible_jour": plan.get("cible_jour"), "plafond_fournisseur": e.get("plafond_fournisseur"),
@@ -282,7 +288,7 @@ def lister_clients(request: Request):
                                        (SELECT count(*) FROM domaines_envoi) AS domaines,
                                        (SELECT count(*) FROM domaines_envoi WHERE etat IN ('warmup','en_service')) AS domaines_actifs""")
         with pg.espace(pg.SCHEMA):
-            membres = pg.lignes("""SELECT identifiant, email, actif, derniere_connexion_at FROM utilisateurs
+            membres = pg.lignes("""SELECT id, identifiant, email, prenom, actif, derniere_connexion_at FROM utilisateurs
                                     WHERE client_id = %(c)s ORDER BY identifiant""", {"c": c["id"]})
         out.append({**{k: c[k] for k in ("slug", "nom", "statut", "fournisseur", "reply_to", "created_at")},
                     **(stats or {}), "membres": membres})
@@ -317,6 +323,31 @@ async def inviter(slug: str, request: Request):
     if autre and (autre["role"] != "client" or autre["client_id"] != c["id"]):
         raise HTTPException(status_code=409, detail="cet identifiant appartient déjà à un autre compte")
     jeton = auth.creer_invitation(ident, b.get("email"), client_id=c["id"], prenom=b.get("prenom"))
+    return {"ok": True, "lien": f"{desinscription.BASE_PUBLIQUE}/mass-email/connexion?activation={jeton}",
+            "valable_heures": auth.DUREE_ACTIVATION_H}
+
+
+@router.post("/api/mm-admin/clients/{slug}/utilisateurs/{uid}/transfert")
+async def transferer(slug: str, uid: int, request: Request):
+    """Change prénom/identifiant/email d'un utilisateur du client et renvoie un lien d'activation :
+    l'ancien mot de passe et l'ancienne double authentification ne marchent plus."""
+    _superadmin(request)
+    c = clients.par_slug(slug)
+    if not c:
+        raise HTTPException(status_code=404, detail="client inconnu")
+    b = await request.json()
+    ident = (b.get("identifiant") or "").strip().lower()
+    if not ident:
+        raise HTTPException(status_code=422, detail="identifiant requis")
+    with pg.espace(pg.SCHEMA):
+        u = pg.ligne("SELECT id FROM utilisateurs WHERE id = %(u)s AND client_id = %(c)s AND role = 'client'",
+                     {"u": uid, "c": c["id"]})
+        autre = pg.ligne("SELECT id FROM utilisateurs WHERE identifiant = %(i)s AND id <> %(u)s", {"i": ident, "u": uid})
+    if not u:
+        raise HTTPException(status_code=404, detail="utilisateur inconnu pour ce client")
+    if autre:
+        raise HTTPException(status_code=409, detail="cet identifiant appartient déjà à un autre compte")
+    jeton = auth.transferer_compte(uid, ident, b.get("email"), b.get("prenom"))
     return {"ok": True, "lien": f"{desinscription.BASE_PUBLIQUE}/mass-email/connexion?activation={jeton}",
             "valable_heures": auth.DUREE_ACTIVATION_H}
 

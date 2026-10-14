@@ -126,12 +126,66 @@ def sante(request: Request):
 
 # ── Série quotidienne (courbes de l'accueil) ─────────────────────────────────
 
+def _tous_espaces(request: Request) -> list[dict]:
+    """Vue d'ensemble (Camille, 14/10/2026) : le superadmin, dans l'ESPACE INTERNE, voit les
+    campagnes et les graphiques de TOUS les espaces (interne + chaque client). Rend la liste des
+    espaces à agréger (le premier = l'interne), ou [] hors de ce cas (client, ou superadmin
+    positionné sur un client : il ne voit alors que cet espace)."""
+    sess = getattr(request.state, "session", None) or {}
+    if sess.get("role") != "superadmin" or pg.schema_courant() != pg.SCHEMA:
+        return []
+    from infra import clients as _clients
+    return [{"slug": "", "nom": "Interne", "schema_pg": pg.SCHEMA, "fournisseur": "sweego"}] + \
+           [{"slug": c["slug"], "nom": c["nom"], "schema_pg": c["schema_pg"], "fournisseur": c.get("fournisseur") or "resend"}
+            for c in _clients.lister()]
+
+
+def _par_espace(request: Request, f):
+    """Exécute `f()` dans chaque espace de la vue d'ensemble (ou seulement l'espace courant).
+    Un espace client en panne ne prive pas le superadmin du reste : il est sauté (journal)."""
+    espaces = _tous_espaces(request)
+    if not espaces:
+        return [(None, f())]
+    out = []
+    for e in espaces:
+        try:
+            with pg.espace(e["schema_pg"]):
+                out.append((e, f()))
+        except Exception as x:  # noqa: BLE001
+            print(f"[vue d'ensemble] espace {e['slug'] or 'interne'} ignoré : {x}", flush=True)
+    return out
+
+
+def _sommer_jours(series: list[list[dict]]) -> list[dict]:
+    """Additionne, jour par jour, les séries de plusieurs espaces (mêmes jours, mêmes clés)."""
+    if not series:
+        return []
+    base = [dict(x) for x in series[0]]
+    for autre in series[1:]:
+        par_jour = {x["jour"]: x for x in autre}
+        for x in base:
+            y = par_jour.get(x["jour"]) or {}
+            for k, v in y.items():
+                if k != "jour" and isinstance(v, (int, float)):
+                    x[k] = (x.get(k) or 0) + v
+    return base
+
+
 @router.get("/stats/volume")
 def volume(request: Request, jours: int = 30):
+    _superadmin(request)
+    res = _par_espace(request, lambda: _volume_espace(jours))
+    mois: dict = {}
+    for _, r in res:
+        for k, v in (r["mois"] or {}).items():
+            mois[k] = (mois.get(k) or 0) + int(v or 0)
+    return {"jours": _sommer_jours([r["jours"] for _, r in res]), "mois": mois}
+
+
+def _volume_espace(jours: int = 30):
     """Accueil simplifié (Camille, 13/10) : une barre par JOUR D'ENVOI, découpée en parts qui
     s'additionnent exactement au volume envoyé ce jour-là (ouverts / délivrés non ouverts /
     rebonds / sans retour) ; clics en détail. En tête : les totaux du mois en cours."""
-    _superadmin(request)
     jours = max(7, min(int(jours), 90))
     lignes = pg.lignes("""
         WITH j AS (SELECT generate_series((now() AT TIME ZONE 'Europe/Paris')::date - (%(n)s - 1),
@@ -167,10 +221,15 @@ def volume(request: Request, jours: int = 30):
 
 @router.get("/stats/serie")
 def serie(request: Request, jours: int = 30):
-    """Envois, livraisons, ouvertures et clics par jour (heure de Paris), toutes campagnes.
-    Lecture seule : sert les courbes des cartes de l'accueil. Les jours sans rien valent 0."""
     _superadmin(request)
     jours = max(7, min(int(jours), 90))
+    res = _par_espace(request, lambda: _serie_espace(jours))
+    return {"jours": jours, "serie": _sommer_jours([r for _, r in res])}
+
+
+def _serie_espace(jours: int) -> list[dict]:
+    """Envois, livraisons, ouvertures et clics par jour (heure de Paris), toutes campagnes.
+    Lecture seule : sert les courbes des cartes de l'accueil. Les jours sans rien valent 0."""
     lignes = pg.lignes("""
         WITH j AS (SELECT generate_series((now() AT TIME ZONE 'Europe/Paris')::date - (%(n)s - 1),
                                           (now() AT TIME ZONE 'Europe/Paris')::date, '1 day')::date AS jour),
@@ -196,7 +255,7 @@ def serie(request: Request, jours: int = 30):
                  LEFT JOIN o USING (jour) LEFT JOIN c USING (jour)
                  LEFT JOIN b USING (jour) LEFT JOIN s USING (jour)
          ORDER BY j.jour""", {"n": jours})
-    return {"jours": jours, "serie": [{**x, "jour": x["jour"].isoformat()} for x in lignes]}
+    return [{**x, "jour": x["jour"].isoformat()} for x in lignes]
 
 
 # ── Campagnes ────────────────────────────────────────────────────────────────
@@ -267,6 +326,15 @@ def entonnoir_campagne(campaign_id: str, request: Request):
 @router.get("/campaigns")
 def liste(request: Request, archives: bool = False):
     _superadmin(request)
+    res = _par_espace(request, lambda: _liste_espace(archives))
+    if len(res) == 1 and res[0][0] is None:
+        return {"campaigns": res[0][1]}
+    tout = [{**c, "espace": e["slug"], "espace_nom": e["nom"], "routeur": e["fournisseur"]} for e, l in res for c in l]
+    tout.sort(key=lambda c: c.get("created_at") or "", reverse=True)
+    return {"campaigns": tout, "vue_ensemble": True}
+
+
+def _liste_espace(archives: bool) -> list[dict]:
     # JIT de PostgreSQL désactivé pour CETTE requête (revue du 30/09 : 964 ms de compilation pour 19 ms
     # d'exécution, le coût estimé dépassant jit_above_cost).
     with pg.connexion() as cur:
@@ -322,7 +390,7 @@ def liste(request: Request, archives: bool = False):
         lignes = [dict(r) for r in cur.fetchall()]
     # Les colonnes brutes de l'entonnoir sont regroupées sous « entonnoir » (les autres clés ne changent pas).
     brutes = set(re.findall(r"\bAS (\w+)", ENTONNOIR_SQL))
-    return {"campaigns": [{**{k: v for k, v in x.items() if k not in brutes}, "entonnoir": _entonnoir(x)} for x in lignes]}
+    return [{**{k: v for k, v in x.items() if k not in brutes}, "entonnoir": _entonnoir(x)} for x in lignes]
 
 
 @router.post("/campaigns")
@@ -846,11 +914,31 @@ def envoyer_bat(campaign_id: str, request: Request, corps: dict):
                               campagne="mm-bat", tags=["mm-bat"],
                               url_desinscription=desinscription.url(0))
         resultats.append({"adresse": e, "ok": bool(r.get("ok")), "erreur": r.get("erreur"),
-                          "de": exp["from_email"]})
+                          "de": exp["from_email"], "id": r.get("transaction_id") or r.get("swg_uid"),
+                          "fournisseur": fournisseurs.nom()})
     _audit(campaign_id, acteur, "bat.sent",
            f"BAT envoyé à {sum(x['ok'] for x in resultats)}/{len(resultats)} adresse(s)",
            {"resultats": resultats})
     return {"resultats": resultats}
+
+
+@router.get("/campaigns/{campaign_id}/bat/statut")
+def statut_bat(campaign_id: str, request: Request, ids: str = ""):
+    """Suivi d'un BAT (13/10/2026) : pour chaque mail envoyé, son dernier état — chez Resend
+    (API + événements du webhook) ou d'après les événements Sweego reçus."""
+    _superadmin(request)
+    _campagne(campaign_id)
+    out = []
+    for mid in [x for x in ids.split(",") if re.fullmatch(r"[A-Za-z0-9_\-.]{6,80}", x)][:5]:
+        evts = pg.lignes("""SELECT event_type, received_at FROM webhook_events
+                             WHERE received_at > now() - interval '3 days' AND raw_payload::text LIKE %(m)s
+                             ORDER BY received_at""", {"m": f"%{mid}%"})
+        ligne = {"id": mid, "evenements": [{"type": e["event_type"], "le": e["received_at"].isoformat()} for e in evts]}
+        if fournisseurs.nom() == "resend":
+            from infra import resend as _rs
+            ligne["fournisseur"] = _rs.statut_email(mid)
+        out.append(ligne)
+    return {"statuts": out}
 
 
 @router.post("/campaigns/{campaign_id}/envoyer")

@@ -97,10 +97,30 @@ def verifier_domaine(fournisseur_id: str) -> dict:
     return {"ok": r.status_code < 300, "statut": r.status_code, "corps": (r.text or "")[:300]}
 
 
+SOUS_DOMAINE_SUIVI = "links"
+
+
 def regler_suivi(fournisseur_id: str, ouvertures: bool = True, clics: bool = False) -> dict:
+    """Active le suivi des ouvertures. Depuis 2026, Resend ne l'APPLIQUE que si un sous-domaine de
+    suivi (`tracking_subdomain`) est configuré ET vérifié : sans lui, le PATCH répond 200 et ne
+    change rien (vécu sur Zylio le 14/10 : 0 ouverture sur les 20 premiers envois). On pose donc
+    le sous-domaine (CNAME `links.<domaine>` à publier) et on RELIT le domaine pour constater."""
     r = requests.patch(f"{RESEND_URL}/domains/{fournisseur_id}", headers=_headers(), timeout=20,
-                       json={"open_tracking": ouvertures, "click_tracking": clics})
-    return {"ok": r.status_code < 300, "statut": r.status_code}
+                       json={"open_tracking": ouvertures, "click_tracking": clics,
+                             "tracking_subdomain": SOUS_DOMAINE_SUIVI})
+    _CACHE_DOMAINES["t"] = 0
+    etat = etat_suivi(lire_domaine(fournisseur_id)) if r.status_code < 300 else {}
+    return {"ok": r.status_code < 300 and etat.get("demande") == ouvertures, "statut": r.status_code, **etat}
+
+
+def etat_suivi(brut: dict) -> dict:
+    """Le suivi des ouvertures fonctionne-t-il VRAIMENT ? Réglage actif + sous-domaine posé +
+    enregistrement « Tracking » vérifié chez Resend."""
+    pistes = [x for x in brut.get("records") or [] if x.get("record") == "Tracking"]
+    verifie = any(x.get("status") == "verified" for x in pistes)
+    demande = bool(brut.get("open_tracking"))
+    return {"demande": demande, "sous_domaine": brut.get("tracking_subdomain"),
+            "dns_verifie": verifie, "actif": demande and bool(brut.get("tracking_subdomain")) and verifie}
 
 
 # ── Contrôle du corps (doc Resend, POST /emails) ─────────────────────────────
@@ -208,6 +228,19 @@ def envoyer_un(*, destinataire: str, subject: str, html_str: str, texte: str,
             "definitif": 400 <= r.status_code < 500 and r.status_code not in (409, 429),
             "quota": "quota_exceeded" in corps_err,
             "erreur": f"resend {r.status_code} : {corps_err}"}
+
+
+def statut_email(email_id: str) -> dict:
+    """Dernier état connu d'un mail chez Resend (GET /emails/{id}) : sent, delivered, bounced,
+    delivery_delayed, complained… Ne lève jamais."""
+    try:
+        r = requests.get(f"{RESEND_URL}/emails/{email_id}", headers=_headers(), timeout=15)
+        if r.status_code != 200:
+            return {"ok": False, "statut": r.status_code}
+        d = r.json()
+        return {"ok": True, "dernier": d.get("last_event"), "a": d.get("to"), "le": d.get("created_at")}
+    except requests.RequestException as e:
+        return {"ok": False, "erreur": str(e)[:150]}
 
 
 def sante() -> dict:

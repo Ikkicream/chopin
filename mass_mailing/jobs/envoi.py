@@ -207,7 +207,9 @@ def preflight(campaign_id: str, acteur: str) -> dict:
         # Le corps exact qu'enverrait un vrai mail, contrôlé champ par champ (doc Sweego).
         essai = fourn.envoyer_un(destinataire="controle@example.com", subject=c["subject"],
                                   html_str=html, texte="x", expediteur={**exp, "_corps_seulement": True},
-                                  campagne=f"mm-{campaign_id}", tags=[etiquette(campaign_id)])
+                                  campagne=f"mm-{campaign_id}", tags=[etiquette(campaign_id)],
+                                  # Comme un vrai envoi : sans lui, Resend refuse (désinscription en un clic obligatoire).
+                                  url_desinscription=desinscription.url(0))
         if essai.get("corps"):
             champs = fourn.valider_corps({**essai["corps"], "_marketing": False} if nom_f != "Sweego" else essai["corps"], verifies)
         ajoute("champs_sweego", bool(champs) and all(x["ok"] for x in champs),

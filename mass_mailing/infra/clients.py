@@ -23,7 +23,8 @@ from __future__ import annotations
 import json
 import re
 import sys
-from datetime import date, timedelta
+from zoneinfo import ZoneInfo
+from datetime import date, datetime, timedelta
 
 from . import pg
 
@@ -58,6 +59,9 @@ CREATE TABLE IF NOT EXISTS domaines_envoi (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- 7e condition (14/10/2026) : suivi des ouvertures réellement actif chez le fournisseur.
+ALTER TABLE domaines_envoi ADD COLUMN IF NOT EXISTS c_suivi_ok BOOLEAN NOT NULL DEFAULT false;
 
 -- Adresse expéditrice et son warm-up. Le plafond du jour se LIT dans le plan : l'envoi
 -- ne le dépasse jamais, quel que soit le volume de la campagne.
@@ -140,10 +144,16 @@ def creer(slug: str, nom: str, reply_to: str | None = None, fournisseur: str = "
 
 # ── Warm-up ──────────────────────────────────────────────────────────────────
 
+# 1re semaine jour par jour (Camille, 13/10/2026 : « 400 le 1er jour, beaucoup trop fort ;
+# j'aurais fait 10 emails/heure ») : 90 le 1er jour d'envoi = 10/heure sur la plage client
+# 9h-18h, puis ×1,5 par jour ouvré jusqu'au palier de la semaine. Jours ouvrés seulement :
+# les clients n'envoient pas le week-end, la rampe n'avance donc pas ces jours-là.
+RAMPE_SEMAINE_1 = (90, 135, 200, 300, 400)
+
+
 def plan_warmup(cible_jour: int, debut: date, premier_palier: int = 400) -> dict:
-    """Même règle que `email-domain-setup/scripts/warmup-plan.mjs` : 300-500/jour la 1re
-    semaine (contacts les plus engagés d'abord), puis doublement hebdomadaire tant que
-    bounces < 2 % et plaintes < 0,1 %. Recalculé ici pour ne pas dépendre de Node à l'envoi."""
+    """1re semaine : rampe quotidienne RAMPE_SEMAINE_1 (jours ouvrés) jusqu'à `premier_palier` ;
+    ensuite doublement hebdomadaire tant que bounces < 2 % et plaintes < 0,1 %."""
     semaines, cap, k = [], max(50, min(premier_palier, cible_jour)), 0
     while True:
         k += 1
@@ -153,13 +163,16 @@ def plan_warmup(cible_jour: int, debut: date, premier_palier: int = 400) -> dict
         if cap >= cible_jour or k >= 20:
             break
         cap *= 2
+    ouvres = [debut + timedelta(days=i) for i in range(7) if (debut + timedelta(days=i)).weekday() < 5]
+    semaines[0]["jours"] = [{"du": j.isoformat(), "plafond_jour": min(v, semaines[0]["plafond_jour"])}
+                            for j, v in zip(ouvres, RAMPE_SEMAINE_1)]
     return {"cible_jour": cible_jour, "debut": debut.isoformat(), "semaines": semaines,
             "conditions": {"bounces_max_pct": 2.0, "plaintes_max_pct": 0.1}}
 
 
 def plafond_du_jour(expediteur: dict, jour: date | None = None) -> int:
     """Combien cette adresse peut envoyer aujourd'hui. 0 avant le début du warm-up."""
-    jour = jour or date.today()
+    jour = jour or datetime.now(ZoneInfo("Europe/Paris")).date()   # le jour À PARIS (serveur en UTC)
     plan = expediteur.get("warmup_plan") or {}
     if isinstance(plan, str):
         plan = json.loads(plan)
@@ -167,6 +180,10 @@ def plafond_du_jour(expediteur: dict, jour: date | None = None) -> int:
     for s in plan.get("semaines") or []:
         if date.fromisoformat(s["du"]) <= jour:
             cap = int(s["plafond_jour"])
+            jours = s.get("jours") or []
+            if jours and jour <= date.fromisoformat(s["au"]):
+                passes = [x for x in jours if date.fromisoformat(x["du"]) <= jour]
+                cap = int((passes[-1] if passes else jours[0])["plafond_jour"])
     if plan.get("semaines") and jour > date.fromisoformat(plan["semaines"][-1]["au"]):
         cap = int(plan["cible_jour"])
     pf = expediteur.get("plafond_fournisseur")
