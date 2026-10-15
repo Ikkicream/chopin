@@ -34,7 +34,7 @@ ICI = Path(__file__).resolve().parent
 sys.path.insert(0, str(ICI))          # les modules de Mass Email s'importent en `infra.*`, `jobs.*`
 
 from infra import auth, clients, pg, stockage  # noqa: E402
-from api import routes, saas  # noqa: E402
+from api import ab, routes, saas  # noqa: E402
 from jobs.clics import enregistrer_webhook  # noqa: E402
 
 app = FastAPI(title="Mass Email", docs_url=None, redoc_url=None, openapi_url=None)
@@ -247,6 +247,7 @@ def sante():
 
 
 app.include_router(saas.router)
+app.include_router(ab.router)
 app.include_router(routes.router)
 app.include_router(routes.public_router)
 

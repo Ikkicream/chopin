@@ -390,7 +390,13 @@ def _liste_espace(archives: bool) -> list[dict]:
         lignes = [dict(r) for r in cur.fetchall()]
     # Les colonnes brutes de l'entonnoir sont regroupées sous « entonnoir » (les autres clés ne changent pas).
     brutes = set(re.findall(r"\bAS (\w+)", ENTONNOIR_SQL))
-    return [{**{k: v for k, v in x.items() if k not in brutes}, "entonnoir": _entonnoir(x)} for x in lignes]
+    # A/B test (15/10/2026) : affiché sous le nom de la campagne.
+    ab = {}
+    if pg.valeur("SELECT to_regclass('ab_tests') IS NOT NULL"):
+        ab = {str(a["campaign_id"]): a for a in pg.lignes("SELECT campaign_id, statut, gagnant FROM ab_tests WHERE statut <> 'annule'")}
+    return [{**{k: v for k, v in x.items() if k not in brutes}, "entonnoir": _entonnoir(x),
+             "ab_statut": (ab.get(str(x["id"])) or {}).get("statut"), "ab_gagnant": (ab.get(str(x["id"])) or {}).get("gagnant")}
+            for x in lignes]
 
 
 @router.post("/campaigns")
@@ -468,7 +474,11 @@ def fiche(campaign_id: str, request: Request):
     # L'expéditeur RÉEL (celui de la campagne, le profil ne servant que de valeur par
     # défaut) : c'est lui que l'écran doit montrer, pas le profil.
     exp = envoi.expediteur(c, profil) if profil or c.get("from_local") else None
-    return {"campaign": c, "cible": tv, "lots": lots, "envois": envois, "jobs": jobs,
+    from jobs import ab_test
+    t = ab_test.lire(campaign_id)
+    ab = {"statut": t["statut"], "taille_a": t["taille_a"], "taille_b": t["taille_b"], "duree_jours": t["duree_jours"],
+          "critere": t["critere"], "gagnant": t["gagnant"]} if t and t["statut"] != "annule" else None
+    return {"ab": ab, "campaign": c, "cible": tv, "lots": lots, "envois": envois, "jobs": jobs,
             "journal": journal, "decisions": decisions, "profil": profil, "expediteur": exp,
             "stats": envoi.statistiques(campaign_id),
             "progression": validation.progression(campaign_id),
@@ -866,6 +876,15 @@ def envoyer_bat(campaign_id: str, request: Request, corps: dict):
     `mm-bat` à part pour ne pas fausser les statistiques, aucun destinataire créé."""
     acteur = _superadmin(request)
     c = _campagne(campaign_id)
+    if corps.get("variante"):
+        # A/B test (15/10/2026) : BAT d'une version précise, même circuit que le BAT de la campagne.
+        from jobs import ab_test
+        t = ab_test.lire(campaign_id)
+        if not t or corps["variante"] not in ab_test.VARIANTES:
+            raise HTTPException(status_code=404, detail="version A/B introuvable")
+        v = ab_test.version(t, corps["variante"])
+        c = {**c, "subject": v["subject"], "preheader": v["preheader"], "html_storage_key": v["html_key"],
+             "text_content": v["text"]}
     brutes = corps.get("adresses") or []
     if not isinstance(brutes, list):
         raise HTTPException(status_code=422, detail="adresses : une liste est attendue")
@@ -1310,6 +1329,31 @@ def clics_csv(campaign_id: str, request: Request, robots: bool = False):
     _audit(campaign_id, acteur, "export.clicks", "Export des clics téléchargé" + (" (avec robots)" if robots else ""))
     return Response(clics.csv_clics(campaign_id, robots), media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="clics-{campaign_id[:8]}.csv"'})
+
+
+# ── Ouverts et cliqueurs, classés humain / robot / ? (15/10/2026) ─────────────
+
+@router.get("/campaigns/{campaign_id}/engagement")
+def engagement_campagne(campaign_id: str, request: Request):
+    _superadmin(request)
+    _campagne(campaign_id)
+    clics.traiter()
+    from jobs import engagement
+    return engagement.engagement(campaign_id)
+
+
+@router.get("/campaigns/{campaign_id}/engagement.csv")
+def engagement_csv(campaign_id: str, request: Request, quoi: str = "ouverts", verdicts: str = ""):
+    acteur = _superadmin(request)
+    _campagne(campaign_id)
+    if quoi not in ("ouverts", "cliqueurs"):
+        raise HTTPException(status_code=422, detail="quoi = ouverts ou cliqueurs")
+    garde = [v for v in verdicts.split(",") if v in ("humain", "robot", "?")] or None
+    from jobs import engagement
+    _audit(campaign_id, acteur, "export.engagement", f"Export des {quoi} téléchargé"
+           + (f" ({', '.join(garde)})" if garde else " (tous)"))
+    return Response(engagement.csv_engagement(campaign_id, quoi, garde), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{quoi}-{campaign_id[:8]}.csv"'})
 
 
 @router.post("/campaigns/{campaign_id}/clics/envoyer")

@@ -25,7 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from infra import clients, pg, sante_compte  # noqa: E402
-from jobs import analyze_csv, apprentissage, capacite, clics, envoi, file, rebonds, risque_adresses, routage, score_clics, validation  # noqa: E402
+from jobs import ab_test, analyze_csv, apprentissage, capacite, clics, envoi, file, rebonds, risque_adresses, routage, score_clics, validation  # noqa: E402
 from jobs.file import ErreurDefinitive  # noqa: E402
 
 EXECUTEURS = {analyze_csv.JOB_TYPE: analyze_csv.executer, **validation.EXECUTEURS,
@@ -125,6 +125,8 @@ def _tour_clients(menage: bool) -> bool:
                     if r.get("ingeres"):
                         _log(f"[{c['slug']}] capacité : {r}")
                     _derniere_capacite_client[c["slug"]] = time.time()
+                for r in ab_test.tour():
+                    _log(f"[{c['slug']}] A/B test : {r}")
                 for r in routage.tour():
                     _log(f"[{c['slug']}] routage : {r.get('campaign_id', '')[:8]} {({k: v for k, v in r.items() if k != 'plan'})}")
                 job = file.tirer(list(EXECUTEURS))
@@ -186,6 +188,8 @@ def boucle() -> None:
         if time.time() - dernier_routage > 60:
             # Agent de routage (jobs/routage.py) : vagues horaires par messagerie, 8h-22h.
             try:
+                for r in ab_test.tour():
+                    _log(f"A/B test : {r}")
                 for r in routage.tour():
                     _log(f"routage : {r.get('campaign_id', '')[:8]} {({k: v for k, v in r.items() if k != 'plan'})}")
             except Exception as e:  # noqa: BLE001

@@ -268,13 +268,35 @@ def _capacites(identite: str) -> dict[str, dict]:
 # ── Une vague ────────────────────────────────────────────────────────────────
 
 def _reserve(campaign_id: str) -> dict[str, list[int]]:
+    # A/B test (15/10/2026) : pendant le test, seul l'échantillon (variante A ou B) est servi.
+    from jobs import ab_test
+    filtre = " AND r.variante IS NOT NULL" if ab_test.retenir(campaign_id) else ""
     par: dict[str, list[int]] = {}
     for x in pg.lignes("""SELECT r.id, split_part(r.email_normalized, '@', 2) AS d FROM recipients r
                            JOIN sending_batches sb ON sb.id = r.sending_batch_id
-                          WHERE r.campaign_id = %(c)s AND r.send_status = 'queued' AND sb.status = 'scheduled'""",
+                          WHERE r.campaign_id = %(c)s AND r.send_status = 'queued' AND sb.status = 'scheduled'""" + filtre,
                        {"c": campaign_id}):
         par.setdefault(capacite.groupe_de(x["d"]), []).append(x["id"])
     return par
+
+
+def _alterner(ids: list[int], variantes: dict, premier: str | None = None) -> list[int]:
+    """Fonction pure : entrelace les destinataires A et B. `premier` = la version en retard sur
+    l'ensemble de la campagne (sinon la plus fournie dans cette liste)."""
+    a = [i for i in ids if variantes.get(i) == "A"]
+    b = [i for i in ids if variantes.get(i) == "B"]
+    autres = [i for i in ids if variantes.get(i) not in ("A", "B")]
+    if premier in ("A", "B") and (a if premier == "A" else b):
+        p, q = (a, b) if premier == "A" else (b, a)
+    else:
+        p, q = (a, b) if len(a) >= len(b) else (b, a)
+    out = []
+    for k in range(max(len(p), len(q))):
+        if k < len(p):
+            out.append(p[k])
+        if k < len(q):
+            out.append(q[k])
+    return out + autres
 
 
 def vague(campaign_id: str) -> dict:
@@ -291,6 +313,12 @@ def vague(campaign_id: str) -> dict:
         return {"suspendu": motif}
     reserve = _reserve(campaign_id)
     restants = {g: len(v) for g, v in reserve.items()}
+    from jobs import ab_test
+    if not any(restants.values()) and ab_test.retenir(campaign_id):
+        # Échantillon du test parti : le reste de la file attend la décision (jobs/ab_test.py).
+        pg.ecrire("UPDATE routage_campagnes SET prochaine_vague = now() + %(i)s WHERE campaign_id = %(c)s",
+                  {"i": INTERVALLE, "c": campaign_id})
+        return {"ab_attente": ab_test.phase(campaign_id)}
     if not any(restants.values()):
         pg.ecrire("""UPDATE sending_batches SET status = 'skipped' WHERE campaign_id = %(c)s AND status = 'scheduled'
                       AND NOT EXISTS (SELECT 1 FROM recipients r WHERE r.sending_batch_id = sending_batches.id AND r.send_status = 'queued')""",
@@ -314,10 +342,25 @@ def vague(campaign_id: str) -> dict:
     choisis: list[int] = []
     numero = (pg.valeur("SELECT COALESCE(max(numero), 0) FROM routage_vagues WHERE campaign_id = %(c)s", {"c": campaign_id}) or 0) + 1
     lignes_plan = []
+    # A/B test (15/10/2026) : pendant le test, chaque vague sert A et B à parts égales
+    # (alternance A, B, A, B… en commençant par la version qui a le plus de retard).
+    variantes = {}
+    if ab_test.retenir(campaign_id):
+        variantes = {x["id"]: x["variante"] for x in pg.lignes(
+            "SELECT id, variante FROM recipients WHERE campaign_id = %(c)s AND send_status = 'queued' AND variante IS NOT NULL",
+            {"c": campaign_id})}
+    reste_ab = {"A": sum(1 for v in variantes.values() if v == "A"), "B": sum(1 for v in variantes.values() if v == "B")}
     for p in plan:
         ids = reserve.get(p["groupe"], [])
         random.shuffle(ids)
+        if variantes:
+            # La version qui a le plus de destinataires en file sur TOUTE la campagne passe
+            # d'abord : l'écart cumulé A/B reste ≤ 1, pas seulement l'écart d'un groupe.
+            ids = _alterner(ids, variantes, "A" if reste_ab["A"] >= reste_ab["B"] else "B")
         pris = ids[:p["volume"]]
+        for i in pris:
+            if variantes.get(i) in reste_ab:
+                reste_ab[variantes[i]] -= 1
         choisis += pris
         lignes_plan.append({**p, "restant_avant": len(ids), "pris": len(pris)})
     sb_id = None

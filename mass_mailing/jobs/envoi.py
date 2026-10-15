@@ -326,6 +326,9 @@ def envoyer_lot(job: dict, *, envoyeur=None) -> dict:
             raise ErreurDefinitive("lot d'envoi introuvable")
         if sb["status"] in ("completed", "skipped", "cancelled"):
             return {"deja_traite": True}
+        if sb["status"] == "scheduled":
+            # Lot remis en RÉSERVE du routage (pause, A/B test) : c'est l'agent qui le resservira.
+            return {"en_reserve": True}
         if sb["c_status"] != "sending":
             # Pas de feu vert (ou pause) : le lot attend, le job ne sert à rien.
             raise ErreurDefinitive(f"campagne en « {sb['c_status']} » : lot non envoyé")
@@ -367,9 +370,38 @@ def envoyer_lot(job: dict, *, envoyeur=None) -> dict:
                           WHERE id = ANY(%(i)s) AND send_status = 'queued'""", {"i": pros})
     # Pression marketing choisie sur la page de préférences (pause, 1 email par mois).
     preferences.filtre_envoi(sb_id)
-    dest = pg.lignes("""SELECT id, email_normalized, email_hash FROM recipients
+    dest = pg.lignes("""SELECT id, email_normalized, email_hash, variante FROM recipients
                          WHERE sending_batch_id = %(s)s AND send_status = 'queued' ORDER BY id""",
                      {"s": sb_id})
+    # A/B test (15/10/2026) : chaque destinataire de l'échantillon reçoit SA version ; pendant le
+    # test, un destinataire hors échantillon ne part pas — il retourne en réserve.
+    from jobs import ab_test
+    if ab_test.retenir(cid):
+        hors = [d["id"] for d in dest if not d.get("variante")]
+        if hors:
+            reserve = pg.valeur("""SELECT id FROM sending_batches WHERE campaign_id = %(c)s AND status = 'scheduled'
+                                    ORDER BY sequence_number LIMIT 1""", {"c": cid})
+            if not reserve:
+                seq = (pg.valeur("SELECT COALESCE(max(sequence_number), 0) FROM sending_batches WHERE campaign_id = %(c)s",
+                                 {"c": cid}) or 0) + 1
+                reserve = pg.valeur("""INSERT INTO sending_batches (campaign_id, sequence_number, recipients_count, status)
+                                       VALUES (%(c)s, %(s)s, %(n)s, 'scheduled') RETURNING id""",
+                                    {"c": cid, "s": seq, "n": len(hors)})
+            pg.ecrire("UPDATE recipients SET sending_batch_id = %(b)s WHERE id = ANY(%(i)s) AND send_status = 'queued'",
+                      {"b": reserve, "i": hors})
+        dest = [d for d in dest if d.get("variante")]
+        # Le plafond de warm-up garde les N premiers : on ordonne le lot pour que, place après place,
+        # la version en retard sur toute la campagne passe d'abord (sinon l'ordre par id avantageait A, 15/10).
+        partis = {x["variante"]: x["n"] for x in pg.lignes(
+            """SELECT variante, count(*) AS n FROM recipients WHERE campaign_id = %(c)s
+                 AND variante IS NOT NULL AND send_status <> 'queued' GROUP BY variante""", {"c": cid})}
+        dest = ordre_rattrapage(dest, partis)
+    versions = {}
+    for v, x in ab_test.contenus(cid).items():
+        h = harmonisation.harmoniser(sweego.nettoyer_html(x["html"]), preheader=x["preheader"],
+                                     url_miroir=desinscription.url_miroir(cid),
+                                     ligne_entete=camp.get("entete_version_en_ligne") is not False)[0]
+        versions[v] = {"subject": x["subject"], "html": h, "texte": (x["text"] or "").strip() or sweego.html_vers_texte(h)}
 
     # Warm-up (espaces clients) : chaque adresse expéditrice a un plafond du jour ; ce qui
     # dépasse reste « queued » et le lot repart demain matin. Une adresse sans plan est refusée.
@@ -412,7 +444,8 @@ def envoyer_lot(job: dict, *, envoyeur=None) -> dict:
             return {"ok": False, "reporte": True}
         cadence()
         exp = expediteur(camp, profil, d["email_hash"])
-        corps_html = desinscription.pied_de_mail(html, d["id"], exp["from_name"],
+        ver = versions.get(d.get("variante") or "") or {"subject": sb["subject"], "html": html, "texte": texte}
+        corps_html = desinscription.pied_de_mail(ver["html"], d["id"], exp["from_name"],
                                                  raison_sociale=exp.get("raison_sociale"),
                                                  adresse=exp.get("adresse_postale"))
         if rappel_actif:
@@ -420,9 +453,9 @@ def envoyer_lot(job: dict, *, envoyeur=None) -> dict:
             corps_html = rappel.envelopper_liens(corps_html, cid, d["id"], (camp.get("rappel") or {}).get("redirection") or "")
         if piege:
             corps_html = clics.ajouter_piege(corps_html, d["id"])
-        r = envoyeur(destinataire=d["email_normalized"], subject=sb["subject"],
+        r = envoyeur(destinataire=d["email_normalized"], subject=ver["subject"],
                      html_str=corps_html,
-                     texte=texte + desinscription.texte_pied(d["id"]) + (clics.texte_piege(d["id"]) if piege else ""),
+                     texte=ver["texte"] + desinscription.texte_pied(d["id"]) + (clics.texte_piege(d["id"]) if piege else ""),
                      expediteur=exp,
                      campagne=f"mm-{cid}", tags=[tag],
                      url_desinscription=desinscription.url(d["id"]))
@@ -484,6 +517,19 @@ def envoyer_lot(job: dict, *, envoyeur=None) -> dict:
                      idempotency_key=f"dispatch:{sb_id}:{reprise.isoformat(timespec='hours')}",
                      priority=50 + sb["sequence_number"], run_after=reprise)
     return {"lot": sb["sequence_number"], "acceptes": acceptes, "rejetes": rejetes, "reste_demain": reste_demain}
+
+
+def ordre_rattrapage(dest: list[dict], partis: dict) -> list[dict]:
+    """Fonction pure : ordonne les destinataires A/B pour que tout préfixe du lot ramène l'écart
+    cumulé (déjà partis + pris) au plus près de 0. Les autres restent à la fin."""
+    files = {v: [d for d in dest if d.get("variante") == v] for v in ("A", "B")}
+    compte = {v: int(partis.get(v, 0)) for v in ("A", "B")}
+    out = []
+    while files["A"] or files["B"]:
+        v = min((x for x in ("A", "B") if files[x]), key=lambda x: (compte[x], x))
+        out.append(files[v].pop(0))
+        compte[v] += 1
+    return out + [d for d in dest if d.get("variante") not in ("A", "B")]
 
 
 def _plafond_warmup(camp: dict, profil: dict | None, dest: list[dict], part: float = 1.0) -> tuple[list[dict], int]:
