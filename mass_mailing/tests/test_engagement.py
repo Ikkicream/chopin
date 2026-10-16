@@ -95,5 +95,15 @@ class PlafondApresAlternance(unittest.TestCase):
         self.assertEqual(sorted(_alterner([0, 1, 2, 3], v, "A")), [0, 1, 2, 3])
 
 
+class ProxyGmail(unittest.TestCase):
+    def test_proxy_gmail_est_indetermine(self):
+        from jobs.engagement import classer_evenement
+        ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/42.0.2311.135 Safari/537.36 Edge/12.246 Mozilla/5.0")
+        self.assertEqual(classer_evenement(ua, "66.249.89.10", 900)[0], "?")
+        # Une autre IP Google (hors proxy d'images) reste un scanner.
+        self.assertEqual(classer_evenement(ua, "74.125.10.10", 900)[0], "robot")
+
+
 if __name__ == "__main__":
     unittest.main()

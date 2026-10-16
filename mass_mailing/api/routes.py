@@ -985,6 +985,32 @@ def mettre_en_pause(campaign_id: str, request: Request):
     return {"ok": True}
 
 
+@router.post("/campaigns/{campaign_id}/stopper")
+async def stopper(campaign_id: str, request: Request):
+    """Stop = la campagne est close (16/10/2026). Exige `confirme: true`."""
+    acteur = _superadmin(request)
+    _campagne(campaign_id)
+    if (await request.json()).get("confirme") is not True:
+        raise HTTPException(status_code=422, detail="confirmation explicite requise")
+    try:
+        return envoi.stopper(campaign_id, acteur)
+    except ErreurDefinitive as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+
+
+@router.post("/campaigns/{campaign_id}/relancer-envoi")
+async def relancer_envoi(campaign_id: str, request: Request):
+    """Relance d'une campagne stoppée : les destinataires non envoyés repartent. Exige `confirme: true`."""
+    acteur = _superadmin(request)
+    _campagne(campaign_id)
+    if (await request.json()).get("confirme") is not True:
+        raise HTTPException(status_code=422, detail="confirmation explicite requise")
+    try:
+        return envoi.relancer_stoppee(campaign_id, acteur)
+    except ErreurDefinitive as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+
+
 @router.post("/campaigns/{campaign_id}/stats")
 def rafraichir_stats(campaign_id: str, request: Request):
     _superadmin(request)

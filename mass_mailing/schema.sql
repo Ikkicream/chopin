@@ -628,3 +628,34 @@ ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS envoi_etale       BOOLEAN;
 -- Ligne d'en-tête visible « pré-en-tête | Voir la version en ligne » (13/10/2026) : désactivable
 -- par campagne (Camille : « tu me la remets à chaque fois, je n'en veux pas »).
 ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS entete_version_en_ligne BOOLEAN NOT NULL DEFAULT true;
+
+
+-- A/B test (15/10/2026) : OPTION par campagne. La colonne recipients.variante est lue par TOUT
+-- envoi : elle doit exister dans chaque espace (PIRAINO bloquée le 15/10 faute de colonne).
+CREATE TABLE IF NOT EXISTS ab_tests (
+    campaign_id         UUID        PRIMARY KEY REFERENCES campaigns(id) ON DELETE CASCADE,
+    statut              TEXT        NOT NULL DEFAULT 'brouillon'
+                        CHECK (statut IN ('brouillon','test','observation','decide','annule')),
+    taille_a            INT         NOT NULL DEFAULT 150 CHECK (taille_a > 0),
+    taille_b            INT         NOT NULL DEFAULT 150 CHECK (taille_b > 0),
+    duree_jours         NUMERIC     NOT NULL DEFAULT 3 CHECK (duree_jours > 0),
+    critere             TEXT        NOT NULL DEFAULT 'ouverture' CHECK (critere IN ('ouverture','clic')),
+    a_subject TEXT, a_preheader TEXT, a_html_key TEXT, a_html_hash TEXT, a_text TEXT,
+    b_subject TEXT, b_preheader TEXT, b_html_key TEXT, b_html_hash TEXT, b_text TEXT,
+    lance_le            TIMESTAMPTZ,
+    envois_finis_le     TIMESTAMPTZ,
+    decision_prevue_le  TIMESTAMPTZ,
+    decide_le           TIMESTAMPTZ,
+    gagnant             TEXT        CHECK (gagnant IN ('A','B')),
+    scores              JSONB,
+    motif               TEXT,
+    par                 TEXT,
+    cree_le             TIMESTAMPTZ NOT NULL DEFAULT now(),
+    maj_le              TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE recipients ADD COLUMN IF NOT EXISTS variante TEXT;
+CREATE INDEX IF NOT EXISTS recipients_variante_idx ON recipients (campaign_id, variante) WHERE variante IS NOT NULL;
+
+-- Stop d'une campagne (16/10/2026) : close (status 'cancelled'), relançable en 2 clics.
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS stoppee_le TIMESTAMPTZ;
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS statut_avant_stop TEXT;

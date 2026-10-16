@@ -14,14 +14,18 @@ l'A/B test.
 Sources :
 - Resend : chaque `email.opened` / `email.clicked` porte IP, navigateur et horodatage
   (webhook_events.raw_payload) ; le délai se mesure depuis `data.created_at` (l'envoi).
-- Sweego (espace interne) : les clics sont déjà classés dans `clicks` (jobs/clics.py,
-  « suspect » devient « ? ») ; les ouvertures n'ont pas de détail → « ? ».
+- Sweego (espace interne) : chaque `email_opened` porte aussi IP, navigateur et horodatage
+  (raw_payload.open, 16/10/2026 : « ce n'est pas le même routeur mais j'ai besoin des mêmes
+  retours ») ; le délai se mesure depuis `recipients.submitted_at`. Les clics Sweego sont déjà
+  classés dans `clicks` (jobs/clics.py, « suspect » devient « ? »). Une ouverture antérieure au
+  webhook (sans événement) reste « ? ».
 
 Règles d'une ouverture, dans l'ordre (la première qui tranche gagne) :
  1. navigateur de robot (headless, bot, crawler, curl…)                         → robot
  2. proxy d'affichage d'une messagerie (Gmail, Front) : chargé quand on lit     → humain
  3. navigateur réduit à « Mozilla/5.0 » : Apple Mail Protection de la vie privée,
     qui précharge les images sans que la personne lise forcément                  → ?
+ 3b. IP du proxy d'images Gmail (66.249.80.0/20) : préchargement ou lecture      → ?
  4. IP d'un centre de données connu (Microsoft, Google, Amazon)                  → robot
  5. moins de 60 s après l'envoi                                                  → robot
  6. ouvertures du même destinataire depuis 3 IP ou plus en moins d'une heure    → robot
@@ -38,7 +42,7 @@ import io
 import ipaddress
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -66,6 +70,17 @@ UA_PROXY_LECTURE = {"googleimageproxy": "Gmail (image chargée à l'affichage)",
 UA_CLIENT_MAIL = [("microsoft outlook", "Outlook"), ("ms-office", "Outlook (Office)"), ("msoffice", "Outlook (Office)"),
                   ("trident/7.0", "Outlook (moteur Windows)"), ("thunderbird", "Thunderbird"),
                   ("iphone", "iPhone"), ("ipad", "iPad"), ("android", "Android")]
+
+
+PROXY_GMAIL = ipaddress.ip_network("66.249.80.0/20")
+
+
+def _proxy_gmail(ip: str | None) -> bool:
+    try:
+        a = ipaddress.ip_address(ip or "")
+    except ValueError:
+        return False
+    return a.version == 4 and a in PROXY_GMAIL
 
 
 def centre_de_donnees(ip: str | None) -> str | None:
@@ -96,6 +111,10 @@ def classer_evenement(ua: str | None, ip: str | None, delai_s: float | None, nb_
             return HUMAIN, nom
     if u == "Mozilla/5.0":
         return INCONNU, "Apple Mail (protection de la vie privée) : préchargement automatique possible"
+    if _proxy_gmail(ip):
+        # 16/10/2026 (PIRAINO) : 481 des 553 adresses Gmail « ouvertes » 5 à 60 min après l'envoi par
+        # le proxy d'images Google — préchargement, et une vraie lecture passe par le même proxy.
+        return INCONNU, "Gmail : images chargées par le proxy Google (préchargement ou lecture, indiscernables)"
     dc = centre_de_donnees(ip)
     if dc:
         return ROBOT, f"IP de centre de données : {dc} (scanner de sécurité)"
@@ -115,9 +134,9 @@ def classer_evenement(ua: str | None, ip: str | None, delai_s: float | None, nb_
 
 
 def _evenements(campaign_id: str, typ: str) -> list[dict]:
-    """Événements Resend d'une campagne (email.opened ou email.clicked), du plus ancien au plus récent."""
+    """Événements Resend (et ouvertures Sweego) d'une campagne, du plus ancien au plus récent."""
     cle = "open" if typ == "email.opened" else "click"
-    return pg.lignes(f"""
+    evts = pg.lignes(f"""
         SELECT r.id AS recipient_id, r.email_normalized AS email, r.variante,
                w.raw_payload->'data'->>'created_at' AS envoye,
                w.raw_payload->'data'->'{cle}'->>'timestamp' AS quand,
@@ -128,8 +147,21 @@ def _evenements(campaign_id: str, typ: str) -> list[dict]:
           JOIN recipients r ON r.campaign_id = %(c)s
                            AND r.provider_message_id = w.raw_payload->'data'->>'email_id'
          WHERE w.provider = 'resend' AND w.event_type = %(t)s
-           AND w.raw_payload->'data'->'tags'->>'campaign' = %(tag)s
-         ORDER BY 5""", {"c": campaign_id, "t": typ, "tag": f"mm-{campaign_id}"})
+           AND w.raw_payload->'data'->'tags'->>'campaign' = %(tag)s""", {"c": campaign_id, "t": typ, "tag": f"mm-{campaign_id}"})
+    if typ == "email.opened":
+        # Sweego : mêmes champs, autre forme (les clics Sweego viennent de la table `clicks`).
+        evts += pg.lignes("""
+            SELECT r.id AS recipient_id, r.email_normalized AS email, r.variante,
+                   to_json(r.submitted_at)#>>'{}' AS envoye,
+                   w.raw_payload->>'timestamp' AS quand,
+                   w.raw_payload->'open'->>'ip_address' AS ip,
+                   w.raw_payload->'open'->>'user_agent' AS ua,
+                   NULL AS lien
+              FROM webhook_events w
+              JOIN recipients r ON r.campaign_id = %(c)s AND r.sweego_message_id = w.raw_payload->>'swg_uid'
+             WHERE w.provider = 'sweego' AND w.event_type = 'email_opened' AND w.campaign_id = %(c)s""",
+                          {"c": campaign_id})
+    return sorted(evts, key=lambda e: _quand(e["quand"]) or datetime.max.replace(tzinfo=timezone.utc))
 
 
 def _classer_liste(evts: list[dict]) -> list[dict]:

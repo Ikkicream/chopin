@@ -303,11 +303,85 @@ def empiler_lots(campaign_id: str) -> int:
     for sb in pg.lignes("""SELECT id, sequence_number FROM sending_batches
                             WHERE campaign_id = %(c)s AND status = 'pending'
                             ORDER BY sequence_number""", {"c": campaign_id}):
+        cle = f"dispatch:{sb['id']}"
+        # Lot déjà tenté (reprise après pause/stop, 16/10/2026) : l'ancien job garde la clé ; on
+        # en prend une neuve, sauf si un job de ce lot attend déjà (pas de doublon).
+        if pg.valeur("""SELECT 1 FROM jobs WHERE job_type = %(t)s AND status IN ('pending','running')
+                          AND payload->>'sending_batch_id' = %(s)s""", {"t": JOB_ENVOYER, "s": str(sb["id"])}):
+            continue
+        if pg.valeur("SELECT 1 FROM jobs WHERE idempotency_key = %(k)s", {"k": cle}):
+            cle += f":reprise:{int(time.time())}"
         if file.empiler(JOB_ENVOYER, campaign_id=campaign_id,
                         payload={"sending_batch_id": str(sb["id"])},
-                        idempotency_key=f"dispatch:{sb['id']}", priority=50 + sb["sequence_number"]):
+                        idempotency_key=cle, priority=50 + sb["sequence_number"]):
             n += 1
     return n
+
+
+# ── Stop et reprise (16/10/2026) ─────────────────────────────────────────────
+# Camille : « une fonction pour la mettre en pause mais aussi pour la stopper, ce qui a pour
+# conséquence de clore la campagne ; permet une relance en 2 clics ».
+# Pause = rien de nouveau ne part, reprise par « Autoriser l'envoi ».
+# Stop  = la campagne est close (statut « cancelled », affiché « Stoppée ») : lot en cours
+#         interrompu, lots et jobs en attente annulés, routage coupé. Les destinataires non
+#         envoyés gardent leur place : « Relancer » les remet en route (bouton + confirmation).
+STATUTS_STOPPABLES = ("sending", "paused", "scheduled")
+
+
+def stopper(campaign_id: str, acteur: str) -> dict:
+    with pg.connexion() as cur:
+        cur.execute("SELECT status FROM campaigns WHERE id = %(c)s FOR UPDATE", {"c": campaign_id})
+        c = cur.fetchone()
+        if not c:
+            raise ErreurDefinitive("campagne introuvable")
+        if c["status"] not in STATUTS_STOPPABLES:
+            raise ErreurDefinitive(f"impossible de stopper une campagne « {c['status']} »")
+        cur.execute("""UPDATE campaigns SET status = 'cancelled', stoppee_le = now(), statut_avant_stop = %(s)s,
+                              paused_at = NULL, updated_at = now() WHERE id = %(c)s""",
+                    {"c": campaign_id, "s": c["status"]})
+        cur.execute("""UPDATE sending_batches SET status = 'cancelled'
+                        WHERE campaign_id = %(c)s AND status IN ('pending','scheduled')""", {"c": campaign_id})
+        cur.execute("""UPDATE jobs SET status = 'completed', last_error = 'annulé : campagne stoppée'
+                        WHERE campaign_id = %(c)s AND job_type = %(t)s AND status = 'pending'""",
+                    {"c": campaign_id, "t": JOB_ENVOYER})
+        cur.execute("SELECT to_regclass('routage_campagnes') IS NOT NULL AS r")
+        if cur.fetchone()["r"]:
+            cur.execute("UPDATE routage_campagnes SET actif = false WHERE campaign_id = %(c)s", {"c": campaign_id})
+        cur.execute("""SELECT count(*) FILTER (WHERE send_status = 'queued') AS restants,
+                              count(*) FILTER (WHERE submitted_at IS NOT NULL) AS partis
+                         FROM recipients WHERE campaign_id = %(c)s""", {"c": campaign_id})
+        n = cur.fetchone()
+        _audit(cur, campaign_id, "user", acteur, "sending.stopped",
+               f"Campagne stoppée : {n['partis']} mail(s) parti(s), {n['restants']} gardé(s) pour une relance")
+    return {"ok": True, "partis": n["partis"], "restants": n["restants"]}
+
+
+def relancer_stoppee(campaign_id: str, acteur: str) -> dict:
+    """Remet en route une campagne stoppée : ses destinataires non envoyés repartent, avec les
+    mêmes contrôles que le feu vert (`autoriser`)."""
+    with pg.connexion() as cur:
+        cur.execute("SELECT status, stoppee_le FROM campaigns WHERE id = %(c)s FOR UPDATE", {"c": campaign_id})
+        c = cur.fetchone()
+        if not c or c["status"] != "cancelled" or not c["stoppee_le"]:
+            raise ErreurDefinitive("seule une campagne stoppée peut être relancée ainsi")
+        cur.execute("""SELECT count(*) AS n FROM recipients WHERE campaign_id = %(c)s AND send_status = 'queued'""",
+                    {"c": campaign_id})
+        if not cur.fetchone()["n"]:
+            raise ErreurDefinitive("plus aucun destinataire à envoyer : rien à relancer")
+        cur.execute("""UPDATE sending_batches SET status = 'pending'
+                        WHERE campaign_id = %(c)s AND status = 'cancelled'
+                          AND EXISTS (SELECT 1 FROM recipients r WHERE r.sending_batch_id = sending_batches.id
+                                        AND r.send_status = 'queued')""", {"c": campaign_id})
+        # Passage par « paused » : `autoriser` refait les contrôles et choisit routage ou lots.
+        cur.execute("UPDATE campaigns SET status = 'paused', paused_at = now(), updated_at = now() WHERE id = %(c)s",
+                    {"c": campaign_id})
+    try:
+        r = autoriser(campaign_id, acteur)
+    except ErreurDefinitive as e:
+        raise ErreurDefinitive(f"campagne remise en pause, relance refusée : {e}") from e
+    with pg.connexion() as cur:
+        _audit(cur, campaign_id, "user", acteur, "sending.restarted", "Campagne stoppée relancée")
+    return r
 
 
 # ── Un lot d'envoi ───────────────────────────────────────────────────────────
@@ -329,8 +403,12 @@ def envoyer_lot(job: dict, *, envoyeur=None) -> dict:
         if sb["status"] == "scheduled":
             # Lot remis en RÉSERVE du routage (pause, A/B test) : c'est l'agent qui le resservira.
             return {"en_reserve": True}
+        if sb["c_status"] in ("paused", "cancelled"):
+            # Pause ou stop (16/10/2026) : le lot attend la reprise — ce n'est pas un échec
+            # (avant : job « mort » et bandeau « Un traitement a échoué » sur la fiche).
+            return {"en_attente": sb["c_status"]}
         if sb["c_status"] != "sending":
-            # Pas de feu vert (ou pause) : le lot attend, le job ne sert à rien.
+            # Pas de feu vert : le lot attend, le job ne sert à rien.
             raise ErreurDefinitive(f"campagne en « {sb['c_status']} » : lot non envoyé")
         cur.execute("""UPDATE sending_batches SET status = 'dispatching', attempts = attempts + 1
                         WHERE id = %(s)s""", {"s": sb_id})
@@ -431,6 +509,20 @@ def envoyer_lot(job: dict, *, envoyeur=None) -> dict:
     # Quota du fournisseur atteint (ex. Resend gratuit : 100/jour) : on arrête le lot proprement,
     # les destinataires restants gardent leur place pour la prochaine ouverture (pas d'« échec »).
     quota_atteint = threading.Event()
+    # Pause / stop pendant le lot (16/10/2026) : le statut est relu toutes les 10 s ; dès qu'il
+    # n'est plus « sending », plus rien ne part et les restants gardent leur place (queued).
+    interrompu, dernier_controle = threading.Event(), [time.monotonic()]
+
+    def campagne_arretee() -> bool:
+        if interrompu.is_set():
+            return True
+        with verrou:
+            if time.monotonic() - dernier_controle[0] < 10:
+                return False
+            dernier_controle[0] = time.monotonic()
+        if pg.valeur("SELECT status FROM campaigns WHERE id = %(c)s", {"c": cid}) != "sending":
+            interrompu.set()
+        return interrompu.is_set()
 
     def cadence():
         with verrou:
@@ -442,6 +534,8 @@ def envoyer_lot(job: dict, *, envoyeur=None) -> dict:
     def un(d):
         if quota_atteint.is_set():
             return {"ok": False, "reporte": True}
+        if campagne_arretee():
+            return {"ok": False, "interrompu": True}
         cadence()
         exp = expediteur(camp, profil, d["email_hash"])
         ver = versions.get(d.get("variante") or "") or {"subject": sb["subject"], "html": html, "texte": texte}
@@ -485,7 +579,19 @@ def envoyer_lot(job: dict, *, envoyeur=None) -> dict:
         res = list(ex.map(pg.meme_espace(un), dest))
     acceptes = sum(1 for r in res if r.get("ok"))
     reportes = sum(1 for r in res if r.get("reporte"))
-    rejetes = len(res) - acceptes - reportes
+    interrompus = sum(1 for r in res if r.get("interrompu"))
+    rejetes = len(res) - acceptes - reportes - interrompus
+    if interrompus:
+        # Pause ou stop en plein lot : le lot garde ses restants pour la reprise, sans nouveau job.
+        etat = pg.valeur("SELECT status FROM campaigns WHERE id = %(c)s", {"c": cid})
+        with pg.connexion() as cur:
+            cur.execute("""UPDATE sending_batches SET status = %(st)s, dispatched_at = now(), accepted_count = %(a)s,
+                                  rejected_count = %(r)s WHERE id = %(s)s""",
+                        {"s": sb_id, "a": acceptes, "r": rejetes, "st": "cancelled" if etat == "cancelled" else "pending"})
+            _audit(cur, cid, "worker", None, "sending.batch_interrupted",
+                   f"Lot {sb['sequence_number']} : {acceptes} mail(s) parti(s), {interrompus} gardé(s) pour la reprise "
+                   f"(campagne {'stoppée' if etat == 'cancelled' else 'en pause'})")
+        return {"lot": sb["sequence_number"], "acceptes": acceptes, "interrompus": interrompus}
     reste_demain += reportes
     erreurs = sorted({r.get("erreur") for r in res if not r.get("ok")} - {None})[:5]
 
