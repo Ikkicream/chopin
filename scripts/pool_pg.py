@@ -676,12 +676,13 @@ _ENG_SITE = """
     LEFT JOIN (
         SELECT ev.email,
                max(ev.occurred_at) FILTER (WHERE ev.event_type = 'sent')  AS last_sent_at,
-               max(ev.occurred_at) FILTER (WHERE ev.event_type = 'open')  AS last_open_at,
-               max(ev.occurred_at) FILTER (WHERE ev.event_type = 'click') AS last_click_at,
+               -- Ouvertures et clics de ROBOTS exclus (scripts/robots_suivi.py, 21/10/2026).
+               max(ev.occurred_at) FILTER (WHERE ev.event_type = 'open'  AND COALESCE(ev.meta->>'verdict', '') <> 'robot') AS last_open_at,
+               max(ev.occurred_at) FILTER (WHERE ev.event_type = 'click' AND COALESCE(ev.meta->>'verdict', '') <> 'robot') AS last_click_at,
                (array_agg(ev.channel ORDER BY ev.occurred_at DESC)
-                    FILTER (WHERE ev.event_type = 'open'))[1]  AS open_channel,
+                    FILTER (WHERE ev.event_type = 'open'  AND COALESCE(ev.meta->>'verdict', '') <> 'robot'))[1]  AS open_channel,
                (array_agg(ev.channel ORDER BY ev.occurred_at DESC)
-                    FILTER (WHERE ev.event_type = 'click'))[1] AS click_channel,
+                    FILTER (WHERE ev.event_type = 'click' AND COALESCE(ev.meta->>'verdict', '') <> 'robot'))[1] AS click_channel,
                max(ev.occurred_at) FILTER (WHERE ev.event_type = 'reply')  AS last_reply_at,
                max(ev.occurred_at) FILTER (WHERE ev.event_type = 'bounce') AS last_bounce_at,
                max(ev.occurred_at) FILTER (WHERE ev.event_type = 'unsub')  AS last_unsub_at

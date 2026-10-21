@@ -48,7 +48,7 @@ def _maintenant() -> str:
 
 
 def deposer(site: str, email: str, kind: str, channel: str = "maildoso",
-            at: str | None = None) -> bool:
+            at: str | None = None, meta: dict | None = None) -> bool:
     """Dépose un engagement dans la file. Ne lève jamais : un pixel ne doit pas
     échouer à cause de sa propre file de secours."""
     try:
@@ -57,7 +57,10 @@ def deposer(site: str, email: str, kind: str, channel: str = "maildoso",
             return False
         ligne = json.dumps({"site": site or "lcr", "email": (email or "").strip().lower(),
                             "kind": kind, "channel": channel or "maildoso",
-                            "at": at or _maintenant()}, ensure_ascii=False)
+                            "at": at or _maintenant(),
+                            # Le verdict personne/robot voyage avec l'événement (revue du 21/10, n°6) :
+                            # sans lui, une ouverture de robot rejouée comptait comme humaine.
+                            "meta": meta or None}, ensure_ascii=False)
         with SPOOL.open("a", encoding="utf-8") as f:
             f.write(ligne + "\n")
         return True
@@ -117,7 +120,8 @@ def rejouer(limite: int = 5000) -> dict:
         try:
             _cpb.record_engagement(d.get("site") or "lcr", d.get("email") or "",
                                    d.get("kind") or "open", d.get("channel") or "maildoso",
-                                   at=d.get("at"))
+                                   at=d.get("at"), meta=d.get("meta"),
+                                   proxy=bool((d.get("meta") or {}).get("proxy")))
             out["rejoues"] += 1
         except Exception:  # noqa: BLE001  (verrou toujours tenu, le plus souvent)
             restants.append(l)

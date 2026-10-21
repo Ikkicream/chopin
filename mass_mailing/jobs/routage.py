@@ -29,7 +29,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from infra import pg  # noqa: E402
-from jobs import capacite, envoi, file  # noqa: E402
+from jobs import capacite, envoi, file, placement  # noqa: E402
 
 PARIS = ZoneInfo("Europe/Paris")
 PART_BASSE = 0.3
@@ -43,6 +43,17 @@ SEUIL_BAS = 0.03
 SEUIL_INVALIDES = 0.05
 MIN_ENVOIS_INVALIDES = 10
 INTERVALLE = timedelta(hours=1)
+# Jamais plus de 10 % d'une vague vers un même domaine destinataire (Camille, 21/10/2026 : 456 mails
+# Gmail en un après-midi, vague après vague). gmail.com, orpi.com, foncia.fr… : chacun ≤ 10 %.
+PART_MAX_DOMAINE = 0.10
+# File jugée « spam probable » (jobs/placement.py) : quelques mails par vague seulement, pour voir si
+# de vraies ouvertures reviennent, au lieu de remplir un dossier Spam (Gmail, 21/10/2026).
+SONDE = 2
+# Une vague reflète la réserve : une file ne prend pas plus de 2 × sa part (21/10/2026).
+FACTEUR_EQUILIBRE = 2.0
+# Domaine coupé de la campagne : une plainte, ou au moins 3 rebonds définitifs faisant ≥ 10 % de ses envois.
+REBONDS_DOMAINE_MIN = 3
+REBONDS_DOMAINE_TAUX = 0.10
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS routage_campagnes (
@@ -56,6 +67,7 @@ CREATE TABLE IF NOT EXISTS routage_campagnes (
     par             TEXT
 );
 ALTER TABLE routage_campagnes ADD COLUMN IF NOT EXISTS groupes_exclus JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE routage_campagnes ADD COLUMN IF NOT EXISTS domaines_exclus JSONB NOT NULL DEFAULT '{}'::jsonb;
 CREATE TABLE IF NOT EXISTS routage_vagues (
     id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     campaign_id     UUID        NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
@@ -154,7 +166,8 @@ def _borner_warmup(campaign_id: str, plan: list[dict]) -> list[dict]:
                          date_trunc('day', now() AT TIME ZONE 'Europe/Paris') AT TIME ZONE 'Europe/Paris'""", {"a": adresse}) or 0
     budget = max(0, cap - int(deja))
     out = []
-    for p in sorted(plan, key=lambda x: x.get("priorite") or 9):
+    # Les sondes passent d'abord : sans elles, une file en spam probable ne serait plus jamais mesurée.
+    for p in sorted(plan, key=lambda x: (0 if x.get("sonde") else 1, x.get("priorite") or 9)):
         v = min(p["volume"], budget)
         budget -= v
         out.append({**p, "volume": v, "raison": p["raison"] + (f" · bornée par le warm-up ({cap} à cette heure)" if v < p["volume"] else "")})
@@ -168,12 +181,14 @@ def taux_lisse(ouverts: int, livres: int) -> float:
 
 
 def planifier(restants: dict[str, int], taux: dict[str, float], capacites: dict[str, dict], part_basse: float,
-              exclus: dict[str, str] | None = None) -> list[dict]:
+              exclus: dict[str, str] | None = None, placements: dict[str, dict] | None = None) -> list[dict]:
     """Plan d'une vague. restants : adresses en réserve par messagerie ; taux : ouverture lissée ;
-    capacites : {groupe: {debit_heure, restant_jour, etat}} ; exclus : {groupe: motif} retirés du routage.
-    Renvoie [{groupe, priorite, volume, raison}]."""
+    capacites : {groupe: {debit_heure, restant_jour, etat}} ; exclus : {groupe: motif} retirés du routage ;
+    placements : {groupe: {etat, motif}} (jobs/placement.py). Renvoie [{groupe, priorite, volume, raison}]."""
     exclus = exclus or {}
-    prio1 = {g for g, n in restants.items() if n > 0 and taux.get(g, 0) >= SEUIL_PRIORITE}
+    placements = placements or {}
+    en_spam = {g for g, p in placements.items() if p.get("etat") == placement.SPAM}
+    prio1 = {g for g, n in restants.items() if n > 0 and taux.get(g, 0) >= SEUIL_PRIORITE and g not in en_spam}
     plan = []
     for g, n in sorted(restants.items(), key=lambda kv: -taux.get(kv[0], 0)):
         if n <= 0:
@@ -191,10 +206,74 @@ def planifier(restants: dict[str, int], taux: dict[str, float], capacites: dict[
         volume = max(0, min(int(debit * part), int(reste_jour * (1.0 if part == 1.0 else part_basse)) if reste_jour else 0, n))
         if part < 1.0 and volume == 0 and n > 0 and reste_jour > 0:
             volume = 1        # toujours un peu de présence, même en priorité basse
-        raison = (f"priorité {'1' if haute else '2'} : ouverture {taux.get(g, 0):.1%}, "
+        raison = (f"priorité {'1' if haute else '2'} : ouverture humaine {taux.get(g, 0):.1%}, "
                   f"part {int(part * 100)} % du débit {debit:.0f}/h, reste du jour {reste_jour}")
-        plan.append({"groupe": g, "priorite": 1 if haute else 2, "volume": volume, "raison": raison})
+        if g in en_spam:
+            volume = min(volume, SONDE)
+            raison = f"SONDE {SONDE}/vague — spam probable : {placements[g].get('motif', '')}"
+        plan.append({"groupe": g, "priorite": 1 if haute else 2, "volume": volume, "raison": raison, "sonde": g in en_spam})
     return plan
+
+
+def plafond_domaine(total: int) -> int:
+    """Fonction PURE : nombre maximum de mails d'une vague vers un même domaine destinataire."""
+    return max(1, int(total * PART_MAX_DOMAINE))
+
+
+def plafonds_equilibre(restants: dict[str, int], total: int) -> dict[str, int]:
+    """Fonction PURE : aucune file ne prend plus de FACTEUR_EQUILIBRE × sa part de la réserve
+    (guide § 3 « répartition égale entre fournisseurs, ne pas envoyer tout le volume vers Gmail »)."""
+    import math
+    n = sum(restants.values())
+    return {g: max(1, math.ceil(total * FACTEUR_EQUILIBRE * k / n)) for g, k in restants.items()} if n else {}
+
+
+def domaines_a_bloquer(stats: dict[str, dict], deja: dict[str, str]) -> dict[str, str]:
+    """Fonction PURE. stats : {domaine: {envoyes, rebonds, plaintes}} sur la campagne.
+    Une plainte, ou ≥ 3 rebonds définitifs faisant ≥ 10 % des envois : le domaine ne reçoit plus rien."""
+    out = {}
+    for d, x in stats.items():
+        if d in deja:
+            continue
+        if x.get("plaintes", 0) >= 1:
+            out[d] = f"{x['plaintes']} plainte(s)"
+        elif x.get("rebonds", 0) >= REBONDS_DOMAINE_MIN and x["rebonds"] / max(1, x.get("envoyes", 0)) >= REBONDS_DOMAINE_TAUX:
+            out[d] = f"{x['rebonds']} rebonds définitifs sur {x['envoyes']} envois"
+    return out
+
+
+def choisir(candidats: dict[str, list[tuple[int, str]]], volumes: dict[str, int], maxima: dict[str, int],
+            ordre: list[str], plafonds: dict[str, int] | None = None, bloques: set[str] | None = None) -> dict[str, list[int]]:
+    """Fonction PURE : destinataires d'une vague, aucun domaine au-delà de PART_MAX_DOMAINE.
+    candidats : {groupe: [(id, domaine)]} dans l'ordre de préférence ; volumes : ce que le plan donne
+    à chaque messagerie ; maxima : ce que sa capacité permet (avant warm-up) ; ordre : priorité.
+    Ce qu'une messagerie ne peut pas prendre (Gmail = un seul domaine) passe aux suivantes, sans
+    jamais dépasser leur capacité ni le total de la vague. plafonds : maximum par file (équilibre) ;
+    bloques : domaines qui ne reçoivent plus rien (plainte, rebonds)."""
+    plafonds = plafonds or {}
+    bloques = bloques or set()
+    total = sum(volumes.values())
+    cap = plafond_domaine(total)
+    par_dom: dict[str, int] = {}
+    pris: dict[str, list[int]] = {g: [] for g in ordre}
+    vus: set[int] = set()
+
+    def servir(g: str, jusqua: int) -> None:
+        jusqua = min(jusqua, plafonds.get(g, jusqua))
+        for i, d in candidats.get(g, []):
+            if d in bloques:
+                continue
+            if len(pris[g]) >= jusqua or sum(len(v) for v in pris.values()) >= total:
+                return
+            if i in vus or par_dom.get(d, 0) >= cap:
+                continue
+            pris[g].append(i); vus.add(i); par_dom[d] = par_dom.get(d, 0) + 1
+
+    for g in ordre:
+        servir(g, volumes.get(g, 0))
+    for g in ordre:
+        servir(g, maxima.get(g, 0))
+    return pris
 
 
 def exclusions_auto(stats: dict[str, tuple[int, int]], deja: dict[str, str]) -> dict[str, str]:
@@ -220,18 +299,54 @@ def _invalides_campagne(campaign_id: str) -> dict[str, tuple[int, int]]:
 
 
 def _taux_par_groupe(identite: str) -> dict[str, float]:
+    """Taux d'ouverture HUMAIN par messagerie (21/10/2026). Avant : ouverture brute — le scanner de
+    Gmail ouvre chaque mail 3 s après la livraison ; Gmail paraissait ouvrir à 18 % (1 vraie
+    ouverture sur 456) et le routage l'a servi à plein débit tout l'après-midi."""
     lignes = pg.lignes("""
-        SELECT split_part(r.email_normalized, '@', 2) AS d, count(r.delivered_at) AS livres,
-               count(*) FILTER (WHERE (r.opened_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM clicks k WHERE k.recipient_id = r.id AND k.verdict = 'robot'))
-                                   OR EXISTS (SELECT 1 FROM clicks k WHERE k.recipient_id = r.id AND k.verdict = 'humain')) AS ouverts
+        SELECT r.id, split_part(r.email_normalized, '@', 2) AS d, r.delivered_at IS NOT NULL AS livre,
+               (r.opened_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM clicks k WHERE k.recipient_id = r.id AND k.verdict = 'robot')) AS ouvert_brut,
+               EXISTS (SELECT 1 FROM clicks k WHERE k.recipient_id = r.id AND k.verdict = 'humain' AND k.type_lien = 'contenu') AS clic_humain
           FROM recipients r JOIN campaigns c ON c.id = r.campaign_id
-         WHERE r.submitted_at IS NOT NULL AND %(i)s = ANY(COALESCE(c.sending_domains, ARRAY[%(i)s]))
-         GROUP BY 1""", {"i": identite})
+         WHERE r.submitted_at IS NOT NULL AND %(i)s = ANY(COALESCE(c.sending_domains, ARRAY[%(i)s]))""", {"i": identite})
+    verdicts = placement.verdicts_ouverture(identite)
     agg: dict[str, list[int]] = {}
     for x in lignes:
         a = agg.setdefault(capacite.groupe_de(x["d"]), [0, 0])
-        a[0] += x["ouverts"]; a[1] += x["livres"]
+        if x["id"] in verdicts:
+            ouvert = verdicts[x["id"]] == "humain"
+        else:   # ouverture sans IP (Sweego) ou pas d'ouverture : règle d'avant
+            ouvert = x["ouvert_brut"]
+        a[0] += int(ouvert or x["clic_humain"]); a[1] += int(x["livre"])
     return {g: taux_lisse(o, l) for g, (o, l) in agg.items()}
+
+
+def analyser_vague_precedente(campaign_id: str, identite: str) -> str | None:
+    """Avant chaque vague : bilan de la vague d'avant (21/10/2026, Camille : « tu n'as même pas analysé
+    la vague d'avant »). Écrit dans le journal de la campagne ; le taux humain qui en sort pilote déjà
+    la priorité de la vague suivante."""
+    prec = pg.ligne("""SELECT numero, min(at) AS at, array_agg(DISTINCT sending_batch_id) FILTER (WHERE sending_batch_id IS NOT NULL) AS lots
+                         FROM routage_vagues WHERE campaign_id = %(c)s GROUP BY numero ORDER BY numero DESC LIMIT 1""",
+                    {"c": campaign_id})
+    if not prec or not prec["lots"]:
+        return None
+    rs = pg.lignes("""SELECT id, split_part(email_normalized, '@', 2) AS d, delivered_at IS NOT NULL AS livre,
+                             send_status = 'bounced' AS rebond, complained_at IS NOT NULL AS plainte
+                        FROM recipients WHERE sending_batch_id = ANY(%(l)s::uuid[])""", {"l": [str(x) for x in prec["lots"]]})
+    if not rs:
+        return None
+    verdicts = placement.verdicts_ouverture(identite, prec["at"] - timedelta(minutes=5))
+    doms: dict[str, int] = {}
+    for x in rs:
+        doms[x["d"]] = doms.get(x["d"], 0) + 1
+    top_d, top_n = max(doms.items(), key=lambda kv: kv[1])
+    v = [verdicts.get(x["id"]) for x in rs]
+    texte = (f"Analyse vague {prec['numero']} : {len(rs)} envoyé(s), {sum(x['livre'] for x in rs)} livré(s), "
+             f"{sum(x['rebond'] for x in rs)} rebond(s), {sum(x['plainte'] for x in rs)} plainte(s) · ouvertures : "
+             f"{v.count('humain')} humaine(s), {v.count('apple')} Apple, {v.count('machine')} machine(s) · "
+             f"domaine le plus servi : {top_d} {top_n} ({top_n / len(rs):.0%})")
+    with pg.connexion() as cur:
+        envoi._audit(cur, campaign_id, "worker", "routage", "routage.analyse", texte)
+    return texte
 
 
 def _partis_aujourdhui(identite: str) -> dict[str, int]:
@@ -267,14 +382,43 @@ def _capacites(identite: str) -> dict[str, dict]:
 
 # ── Une vague ────────────────────────────────────────────────────────────────
 
-def _reserve(campaign_id: str) -> dict[str, list[int]]:
+def _stats_domaines(campaign_id: str) -> dict[str, dict]:
+    """Par domaine destinataire : envoyés, rebonds DÉFINITIFS (pas les boîtes pleines), plaintes."""
+    return {x["d"]: x for x in pg.lignes("""
+        SELECT split_part(email_normalized, '@', 2) AS d, count(*) AS envoyes,
+               count(*) FILTER (WHERE send_status = 'bounced' AND COALESCE(bounce_type, '') !~* '^(transient|undetermined)') AS rebonds,
+               count(*) FILTER (WHERE complained_at IS NOT NULL) AS plaintes
+          FROM recipients WHERE campaign_id = %(c)s AND submitted_at IS NOT NULL GROUP BY 1""", {"c": campaign_id})}
+
+
+def _ordre_de_passage(campaign_id: str, identite: str, ids: list[int]) -> dict[int, tuple]:
+    """Qui part en premier (guide § 3 : « les plus engagés d'abord ») : clé de tri par destinataire.
+    1. domaine où de vraies personnes ont déjà ouvert nos mails ; 2. risque de rebond le plus bas
+    (modèle appris chaque nuit, jobs/risque_adresses) ; le hasard départage (liste déjà mélangée)."""
+    if not ids:
+        return {}
+    from jobs import risque_adresses
+    lignes = pg.lignes("SELECT id, email_normalized e, validation_provider_status v FROM recipients WHERE id = ANY(%(i)s)", {"i": ids})
+    humains = placement.verdicts_ouverture(identite)
+    doms_lus = {x["d"] for x in pg.lignes("""SELECT DISTINCT split_part(email_normalized, '@', 2) AS d FROM recipients
+                                             WHERE id = ANY(%(i)s)""", {"i": [i for i, v in humains.items() if v == "humain"]})}
+    with pg.espace(pg.SCHEMA):        # le modèle est appris une fois pour toutes, dans l'espace plateforme
+        m = risque_adresses.modele_courant()
+    out = {}
+    for x in lignes:
+        p = risque_adresses.probabilite(m, risque_adresses.facteurs(x["e"], x["v"]))[0] if m else 0.0
+        out[x["id"]] = (0 if x["e"].rsplit("@", 1)[-1] in doms_lus else 1, round(p, 2))
+    return out
+
+
+def _reserve(campaign_id: str, avec_domaine: bool = False) -> dict[str, list]:
     # A/B test : toute la file est servie, échantillon compris (21/10/2026 — il ne retient plus rien).
-    par: dict[str, list[int]] = {}
+    par: dict[str, list] = {}
     for x in pg.lignes("""SELECT r.id, split_part(r.email_normalized, '@', 2) AS d FROM recipients r
                            JOIN sending_batches sb ON sb.id = r.sending_batch_id
                           WHERE r.campaign_id = %(c)s AND r.send_status = 'queued' AND sb.status = 'scheduled'""",
                        {"c": campaign_id}):
-        par.setdefault(capacite.groupe_de(x["d"]), []).append(x["id"])
+        par.setdefault(capacite.groupe_de(x["d"]), []).append((x["id"], x["d"]) if avec_domaine else x["id"])
     return par
 
 
@@ -333,7 +477,17 @@ def vague(campaign_id: str) -> dict:
         pg.ecrire("UPDATE routage_campagnes SET actif = false, suspendu_motif = %(m)s WHERE campaign_id = %(c)s",
                   {"m": motif, "c": campaign_id})
         return {"suspendu": motif}
-    reserve = _reserve(campaign_id)
+    # Vrai serveur de chaque domaine pro de la réserve (21/10/2026) : résolu une fois, puis en cache.
+    capacite.charger_mx()
+    try:
+        from infra import mx
+        mx.resoudre({x["d"] for x in pg.lignes("""SELECT DISTINCT split_part(email_normalized, '@', 2) AS d FROM recipients
+                                                   WHERE campaign_id = %(c)s AND send_status = 'queued'""", {"c": campaign_id})})
+    except Exception:  # noqa: BLE001 — DNS en panne : les domaines non résolus restent « autres »
+        pass
+    reserve_dom = _reserve(campaign_id, avec_domaine=True)
+    domaine_de = {i: d for v in reserve_dom.values() for i, d in v}
+    reserve = {g: [i for i, _ in v] for g, v in reserve_dom.items()}
     restants = {g: len(v) for g, v in reserve.items()}
     from jobs import ab_test
     if not any(restants.values()) and ab_test.en_cours(campaign_id):
@@ -358,7 +512,33 @@ def vague(campaign_id: str) -> dict:
         with pg.connexion() as cur:
             envoi._audit(cur, campaign_id, "worker", "routage", "routage.exclusion",
                          " ; ".join(f"{capacite.NOMS.get(g, g)} : {m}" for g, m in nouvelles.items()))
-    plan = planifier(restants, _taux_par_groupe(identite), _capacites(identite), float(rc["part_basse"]), exclus)
+    dom_exclus = dict(rc.get("domaines_exclus") or {})
+    nouveaux = domaines_a_bloquer(_stats_domaines(campaign_id), dom_exclus)
+    if nouveaux:
+        dom_exclus.update(nouveaux)
+        pg.ecrire("UPDATE routage_campagnes SET domaines_exclus = %(e)s::jsonb WHERE campaign_id = %(c)s",
+                  {"e": json.dumps(dom_exclus, ensure_ascii=False), "c": campaign_id})
+        with pg.connexion() as cur:
+            envoi._audit(cur, campaign_id, "worker", "routage", "routage.exclusion",
+                         "Domaine(s) coupé(s) de la campagne : " + " ; ".join(f"{d} ({m})" for d, m in nouveaux.items()))
+    try:
+        analyser_vague_precedente(campaign_id, identite)
+    except Exception:  # noqa: BLE001 — l'analyse ne bloque jamais une vague
+        pass
+    try:
+        placements = placement.suivre(campaign_id, identite)
+    except Exception:  # noqa: BLE001 — sans mesure, la vague part sur les autres règles
+        placements = {}
+    plan = planifier(restants, _taux_par_groupe(identite), _capacites(identite), float(rc["part_basse"]), exclus, placements)
+    # Fiche de décision (skill pilotage § 15) : chaque file dit ce qui a été mesuré et ce qui en découle.
+    caps = _capacites(identite)
+    for p in plan:
+        pl, cp = placements.get(p["groupe"]) or {}, caps.get(p["groupe"]) or {}
+        if pl and not p["raison"].startswith("SONDE"):
+            p["raison"] += f" · placement : {pl['etat'].replace('_', ' ')} ({pl['motif']})"
+        if cp.get("etat") and cp["etat"] != "warming":
+            p["raison"] += f" · file {cp['etat']}"
+    maxima = {p["groupe"]: p["volume"] for p in plan}
     if pg.schema_courant() != pg.SCHEMA:
         plan = _borner_warmup(campaign_id, plan)
     choisis: list[int] = []
@@ -374,19 +554,35 @@ def vague(campaign_id: str) -> dict:
             "SELECT id, variante FROM recipients WHERE campaign_id = %(c)s AND send_status = 'queued' AND variante IS NOT NULL",
             {"c": campaign_id})}
     reste_ab = {"A": sum(1 for v in variantes.values() if v == "A"), "B": sum(1 for v in variantes.values() if v == "B")}
+    candidats = {}
+    try:
+        ordre = _ordre_de_passage(campaign_id, identite, [i for p in plan if p["volume"] for i in reserve.get(p["groupe"], [])])
+    except Exception:  # noqa: BLE001 — sans score, ordre au hasard comme avant
+        ordre = {}
     for p in plan:
         ids = reserve.get(p["groupe"], [])
         random.shuffle(ids)
+        ids.sort(key=lambda i: ordre.get(i, (1, 1.0)))
         if variantes:
             # La version qui a le plus de destinataires en file sur TOUTE la campagne passe
             # d'abord : l'écart cumulé A/B reste ≤ 1, pas seulement l'écart d'un groupe.
             ids = _alterner(ids, variantes, "A" if reste_ab["A"] >= reste_ab["B"] else "B")
-        pris = ids[:p["volume"]]
+        candidats[p["groupe"]] = [(i, domaine_de.get(i, "")) for i in ids]
+    # Aucun domaine destinataire au-delà de 10 % de la vague (21/10/2026).
+    total = sum(p["volume"] for p in plan)
+    plafonds = plafonds_equilibre({g: n for g, n in restants.items() if g not in exclus}, total)
+    selection = choisir(candidats, {p["groupe"]: p["volume"] for p in plan}, maxima, [p["groupe"] for p in plan],
+                        plafonds, set(dom_exclus))
+    cap_dom = plafond_domaine(total)
+    for p in plan:
+        pris = selection.get(p["groupe"], [])
         for i in pris:
             if variantes.get(i) in reste_ab:
                 reste_ab[variantes[i]] -= 1
         choisis += pris
-        lignes_plan.append({**p, "restant_avant": len(ids), "pris": len(pris)})
+        raison = p["raison"] + (f" · bornée à {min(p['volume'], plafonds.get(p['groupe'], p['volume']))} (équilibre) et {cap_dom} max par domaine"
+                                if len(pris) != p["volume"] else "")
+        lignes_plan.append({**p, "raison": raison, "restant_avant": len(candidats[p["groupe"]]), "pris": len(pris)})
     sans_version = [i for i in choisis if i not in variantes] if en_ab else []
     if sans_version:
         compte = {x["variante"]: x["n"] for x in pg.lignes(
@@ -419,7 +615,8 @@ def vague(campaign_id: str) -> dict:
     with pg.connexion() as cur:
         envoi._audit(cur, campaign_id, "worker", "routage", "routage.vague",
                      f"Vague {numero} : {len(choisis)} mail(s) — " + ", ".join(f"{capacite.NOMS.get(p['groupe'], p['groupe'])} {p['pris']}" for p in lignes_plan if p["pris"]),
-                     {"plan": lignes_plan})
+                     {"plan": lignes_plan, "placements": placements, "domaines_exclus": dom_exclus,
+                      "plafond_domaine": cap_dom, "plafonds_equilibre": plafonds})
     return {"numero": numero, "envoyes": len(choisis), "plan": lignes_plan}
 
 
@@ -444,6 +641,7 @@ def tour() -> list[dict]:
 
 def etat(campaign_id: str) -> dict:
     appliquer_schema()
+    capacite.charger_mx()
     rc = pg.ligne("SELECT * FROM routage_campagnes WHERE campaign_id = %(c)s", {"c": campaign_id})
     if not rc:
         return {"actif": False, "existe": False}

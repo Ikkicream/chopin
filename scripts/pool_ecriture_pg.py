@@ -350,12 +350,16 @@ def record_emelia_event(contact_id: str, site_code: str, event_type: str,
 
 def record_engagement(site_code: str, email: str, kind: str, channel: str,
                       at: str | None = None, only_if_null: bool = False,
-                      proxy: bool = False) -> bool:
+                      proxy: bool = False, meta: dict | None = None) -> bool:
     if kind not in ("open", "click") or not email or "@" not in email:
         return False
     at = str(at or _now_iso())
-    cols = [("last_opened_at", "last_open_channel")]
-    if kind == "click":
+    # Un ROBOT (scanner Gmail, antivirus d'entreprise : scripts/robots_suivi.py, 21/10/2026) est
+    # journalisé avec son verdict, mais ne pose AUCUNE date d'engagement : ces dates pilotent les
+    # segments « a ouvert / a cliqué » et les scénarios Mozart des engagés.
+    robot = (meta or {}).get("verdict") == "robot"
+    cols = [] if robot else [("last_opened_at", "last_open_channel")]
+    if kind == "click" and not robot:
         cols = [("last_clicked_at", "last_click_channel")] + cols
     for col, ch in cols:
         garde = f"cs.{col} IS NULL" if only_if_null else f"(cs.{col} IS NULL OR cs.{col} < %(at)s::timestamptz)"
@@ -366,10 +370,10 @@ def record_engagement(site_code: str, email: str, kind: str, channel: str,
                 {"at": at, "ch": channel, "s": site_code, "e": _norm(email)})
     try:
         import pg_sync
-        pg_sync.record_event(_norm(email), kind, site_code, channel, at=at)
+        pg_sync.record_event(_norm(email), kind, site_code, channel, at=at, meta=meta)
     except Exception as e:  # noqa: BLE001
         print(f"[pool_pg] journal d'engagement : {type(e).__name__}: {e}", flush=True)
-    if kind == "click" or not proxy:
+    if (kind == "click" or not proxy) and not robot:
         try:
             import expediteur
             expediteur.confirmer(email)

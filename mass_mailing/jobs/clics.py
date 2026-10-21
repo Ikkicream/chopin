@@ -27,6 +27,7 @@ import hmac
 import io
 import ipaddress
 import json
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -110,6 +111,26 @@ def _type_lien(url: str) -> str:
     if desinscription.CHEMIN_MIROIR in u:
         return "miroir"
     return "contenu"
+
+
+# Propriétaires d'IP qui ne sont jamais une personne derrière un écran : antivirus de messagerie et
+# passerelles (21/10/2026 — Zylio : 3 clics « humains » venaient de Microsoft 4.251.36.x, qui
+# visitait TOUS les liens du mail, désinscription comprise, 20 à 80 s après la livraison).
+_CENTRES = re.compile(r"microsoft|msft|azure|google|amazon|aws|proofpoint|mimecast|barracuda|cisco|ironport|"
+                      r"forcepoint|trend ?micro|sophos|symantec|broadcom|fortinet|vade|mailcontrol|digitalocean|"
+                      r"hetzner|linode|akamai|cloudflare|fastly|zscaler-scan", re.I)
+
+
+def _centre_de_donnees(ip: str) -> str:
+    """Organisation de l'IP si c'est un centre de données connu (cache whois de infra/ouvertures)."""
+    if not ip:
+        return ""
+    from infra import ouvertures
+    try:
+        org = ouvertures.organisation(ip)
+    except Exception:  # noqa: BLE001 — whois indisponible : on ne conclut rien
+        return ""
+    return org if _CENTRES.search(org or "") else ""
 
 
 def _ip_robot(ip: str, cidrs: list[str]) -> bool:
@@ -208,6 +229,13 @@ def classer(campaign_id: str) -> dict:
                 raisons.append("navigateur de robot : " + next(a for a in agents if a in ua))
             if k["ip"] and _ip_robot(k["ip"], R.get("ips_robots", [])):
                 raisons.append("IP listée comme robot")
+            centre = _centre_de_donnees(k["ip"])
+            if centre:
+                raisons.append(f"IP de {centre.split()[0]} (antivirus ou passerelle)")
+            # Même visite sur un lien de contenu ET sur la désinscription : un humain choisit l'un ou l'autre.
+            types = {x["type_lien"] for x in liste if abs((x["clicked_at"] - k["clicked_at"]).total_seconds()) <= fen}
+            if {"contenu", "desinscription"} <= types:
+                raisons.append("contenu et désinscription visités ensemble (scanner)")
             if raisons:
                 verdict = "robot"
             elif not k["opened_at"] and R.get("sans_ouverture", "suspect") == "suspect":

@@ -35,6 +35,10 @@ class Taxonomie(unittest.TestCase):
             # Cas réels du 26/09 : Sweego étiquette « hard_bounce » un 451 de Microsoft (S3115).
             ("hard_bounce", 451, "451 4.7.652 The mail server [185.255.28.17] has exceeded the maximum number of connections. (S3115)", "transient_rate_limit"),
             ("hard_bounce", 554, "554 30 Sorry, your message cannot be delivered. This mailbox is disabled (554.30).", "permanent_invalid_recipient"),
+            # Cas réel du 21/10 (Resend) : le conseil type contient « reputation », ce n'est PAS un refus anti-spam.
+            ("hard_bounce", 550, "Permanent General The recipient's email provider sent a hard bounce message, but didn't specify the reason "
+             "for the hard bounce. We recommend removing the recipient's email address from your mailing list. Sending messages to "
+             "addresses that produce hard bounces can have a negative impact on your reputation as a sender.", "permanent_unknown"),
         ]
         for etat, code, texte, attendu in cas:
             self.assertEqual(classer_reponse(etat, code, texte), attendu, texte)
@@ -114,6 +118,25 @@ class Reprise(unittest.TestCase):
     def test_nouvelle_plainte_repasse_en_pause(self):
         d = decider({**self.E, "derniere_suspension": self.T - self.timedelta(hours=49)}, m(), m(tentes=10, acceptes=10, plaintes=1), AUJ, self.T)
         self.assertEqual(d["decision"], "suspendre")
+
+
+
+class TypesResend(unittest.TestCase):
+    """21/10/2026 : « Permanent General » avait été lu comme un refus anti-spam (mot « reputation »)."""
+
+    def test_types(self):
+        from jobs.capacite import categorie_resend
+        self.assertEqual(categorie_resend("Permanent", "General"), "permanent_unknown")
+        self.assertEqual(categorie_resend("Permanent", "NoEmail"), "permanent_invalid_recipient")
+        self.assertEqual(categorie_resend("Transient", "MailboxFull"), "transient_mailbox_full")
+        self.assertEqual(categorie_resend("Transient", "ContentRejected"), "permanent_content_or_url")
+        self.assertIsNone(categorie_resend("Undetermined", "Undetermined"))
+
+    def test_evenement(self):
+        from jobs.capacite import analyser_evenement_resend
+        p = {"data": {"to": ["a@laforet.com"], "from": "Zylio <x@news.zylio.email>",
+                      "bounce": {"type": "Permanent", "subType": "General", "message": "… your reputation as a sender."}}}
+        self.assertEqual(analyser_evenement_resend("email.bounced", p, "e1")["categorie"], "permanent_unknown")
 
 
 if __name__ == "__main__":

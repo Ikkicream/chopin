@@ -48,7 +48,10 @@ def calculer(campaign_id: str) -> dict:
     """, {"t": c["target_version_id"]})
     k = pg.ligne("""
         SELECT count(DISTINCT recipient_id) AS bruts,
-               count(DISTINCT recipient_id) FILTER (WHERE verdict = 'humain') AS humains,
+               -- Un clic = le lien du message (21/10/2026) : une visite de la page de désinscription par une
+               -- personne n'est pas un clic (la carte disait 2, la fiche 0 : c'étaient 2 désinscriptions abandonnées).
+               count(DISTINCT recipient_id) FILTER (WHERE verdict = 'humain' AND type_lien = 'contenu') AS humains,
+               count(DISTINCT recipient_id) FILTER (WHERE verdict = 'humain' AND type_lien = 'desinscription') AS visites_desinscription,
                count(DISTINCT recipient_id) FILTER (WHERE verdict = 'suspect') AS suspects,
                count(*) AS evenements
           FROM clicks WHERE campaign_id = %(c)s
@@ -61,6 +64,12 @@ def calculer(campaign_id: str) -> dict:
                                 (SELECT 1 FROM clicks k WHERE k.recipient_id = r.id AND k.verdict = 'robot')) AS probables
           FROM recipients r WHERE r.campaign_id = %(c)s
     """, {"c": campaign_id})
+    # Ouvertures de vraies personnes (21/10/2026) : la même définition que la barre par webmail et le
+    # routage (jobs/placement.ouvertures_campagne). Sans IP ni logiciel (Sweego) : règle d'avant.
+    from jobs import placement
+    oc = placement.ouvertures_campagne(campaign_id)
+    if oc is not None:
+        o = {"brutes": o["brutes"], "probables": len(oc["humains"]), "apple": len(oc["apple"]), "machines": len(oc["machines"])}
     rap = pg.ligne("""
         SELECT count(DISTINCT recipient_id) FILTER (WHERE action = 'visite') AS visites,
                count(DISTINCT recipient_id) FILTER (WHERE action = 'accepte') AS oui
@@ -80,15 +89,16 @@ def calculer(campaign_id: str) -> dict:
     fin = pg.ligne("""
         WITH d AS (
             SELECT r.unsubscribed_at IS NOT NULL AS desabonne,
-                   EXISTS (SELECT 1 FROM clicks k WHERE k.recipient_id = r.id AND k.verdict = 'humain') AS clic_humain,
-                   (r.opened_at IS NOT NULL AND NOT EXISTS
-                       (SELECT 1 FROM clicks k WHERE k.recipient_id = r.id AND k.verdict = 'robot')) AS ouverture
+                   EXISTS (SELECT 1 FROM clicks k WHERE k.recipient_id = r.id AND k.verdict = 'humain' AND k.type_lien = 'contenu') AS clic_humain,
+                   CASE WHEN %(mesure)s THEN r.id = ANY(%(h)s)
+                        ELSE (r.opened_at IS NOT NULL AND NOT EXISTS
+                       (SELECT 1 FROM clicks k WHERE k.recipient_id = r.id AND k.verdict = 'robot')) END AS ouverture
               FROM recipients r WHERE r.target_version_id = %(t)s AND r.delivered_at IS NOT NULL)
         SELECT count(*) FILTER (WHERE desabonne) AS desabonnes,
                count(*) FILTER (WHERE NOT desabonne AND (ouverture OR clic_humain)) AS ouverts,
                count(*) FILTER (WHERE NOT desabonne AND NOT ouverture AND NOT clic_humain) AS non_ouverts,
                count(*) FILTER (WHERE NOT desabonne AND clic_humain) AS clics
-          FROM d""", {"t": c["target_version_id"]})
+          FROM d""", {"t": c["target_version_id"], "mesure": oc is not None, "h": list(oc["humains"]) if oc else []})
     rappel_actif = bool(pg.valeur("SELECT (rappel->>'actif')::boolean FROM campaigns WHERE id = %(c)s",
                                   {"c": campaign_id}))
 
@@ -110,8 +120,10 @@ def calculer(campaign_id: str) -> dict:
         },
         "engagement": {
             "clics_bruts": _n(k["bruts"]), "robots": _n(robots), "suspects": _n(k["suspects"]),
-            "humains": _n(k["humains"]), "evenements": _n(k["evenements"]),
+            "humains": _n(k["humains"]), "visites_desinscription": _n(k["visites_desinscription"]), "evenements": _n(k["evenements"]),
             "ouvertures_brutes": _n(o["brutes"]), "ouvertures_probables": _n(o["probables"]),
+            "ouvertures_apple": _n(o.get("apple")), "ouvertures_machines": _n(o.get("machines")),
+            "ouvertures_classees": oc is not None,
             "rappel_actif": rappel_actif,
             "visites": max(0, _n(rap["visites"]) - _n(visites_robots)), "visites_robots": _n(visites_robots),
             "oui": _n(rap["oui"]), "desinscriptions": _n(r["desinscriptions"]),

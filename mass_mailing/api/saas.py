@@ -14,6 +14,7 @@ from datetime import date
 from fastapi import APIRouter, HTTPException, Request
 
 from infra import auth, cles_api, clients, desinscription, fournisseurs, onboarding, pg
+from infra import compteur_envois as compteur_envois_mod
 
 router = APIRouter()
 
@@ -367,6 +368,13 @@ def retirer_acces(slug: str, uid: int, request: Request):
     if not n:
         raise HTTPException(status_code=404, detail="utilisateur inconnu pour ce client")
     return {"ok": True}
+
+
+# ── Superadmin : compteur d'envois dans le bandeau (21/10/2026) ───────────────
+@router.get("/api/mm-admin/compteur-envois")
+def compteur_envois(request: Request):
+    _superadmin(request)
+    return compteur_envois_mod.etat()
 
 
 # ── Superadmin : clés d'API (20/10/2026) ──────────────────────────────────────

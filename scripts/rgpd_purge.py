@@ -120,7 +120,7 @@ def main_pg(apply=False):
         return
     for cid, em, _ in cibles:
         anonyme = f"purged-{cid}@anonymized.local"
-        pool_pg._ecrire("UPDATE email_events SET email = %(a)s WHERE email = %(e)s",
+        pool_pg._ecrire("UPDATE email_events SET email = %(a)s, meta = meta - 'ip' - 'ua' WHERE email = %(e)s",
                         {"a": anonyme, "e": em})
         pool_pg._ecrire("""UPDATE contacts SET prenom = '', nom = '', tel = '', website = '',
                                   societe = '', job_title = '', civility = '', job_function = '',

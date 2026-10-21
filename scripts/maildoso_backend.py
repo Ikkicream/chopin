@@ -227,6 +227,62 @@ def _toutes_pleines(site: str) -> bool:
         return False
 
 
+def _echeance_passee(fin_lot) -> bool:
+    if fin_lot is None:
+        return False
+    from datetime import datetime as _dt
+    return _dt.now(fin_lot.tzinfo) >= fin_lot
+
+
+def _capacite_restante(site: str, usage: str | None = None) -> int:
+    """Ce que les boîtes du pool peuvent encore envoyer aujourd'hui (plafond effectif − envoyés)."""
+    try:
+        import expediteur
+        return sum(b["reste"] for b in expediteur.boites(site)
+                   if b["active"] and (usage is None or b.get("usage") == usage))
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _boite_a_de_la_place(site: str, email_contact: str, usage: str | None = None) -> bool:
+    """Le contact pourra-t-il partir AUJOURD'HUI ? Oui si sa boîte attitrée a encore de la place
+    (elle est seulement en pause de cadence), ou s'il n'a pas de boîte et qu'une boîte du pool en a."""
+    try:
+        import expediteur
+        bs = expediteur.boites(site)
+        a = expediteur.affinite((email_contact or "").strip().lower())
+        if a:
+            b = next((x for x in bs if x["email"] == a["boite"]), None)
+            return bool(b and b["active"] and b["reste"] > 0)
+        return any(b["active"] and b["reste"] > 0 and (usage is None or b.get("usage") == usage) for b in bs)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _attente_boites_des(site: str, contacts: list[dict], usage: str | None = None, fin_lot=None) -> int:
+    """Secondes avant que la première boîte attendue par ces contacts sorte de sa pause (20 à 242 s),
+    jamais au-delà de la fin de la tranche de la campagne."""
+    try:
+        import expediteur
+        boites = {b["email"] for b in expediteur.boites(site) if b["active"] and b["reste"] > 0
+                  and (usage is None or b.get("usage") == usage)}
+        voulues = set()
+        for it in contacts:
+            a = expediteur.affinite((it.get("email") or "").strip().lower())
+            voulues |= {a["boite"]} if a else boites
+        restes = []
+        for m in voulues & boites:
+            ecoule = _secondes_depuis_dernier_envoi(m)
+            restes.append(0 if ecoule is None else max(0, ECART_MIN_BOITE - ecoule))
+        attente = int(min(max(ECART_MIN_LOT, min(restes) + 2), ECART_MIN_BOITE + 2)) if restes else ECART_MIN_BOITE
+    except Exception:  # noqa: BLE001
+        attente = ECART_MIN_BOITE
+    if fin_lot is not None:
+        from datetime import datetime as _dt
+        attente = max(1, min(attente, int((fin_lot - _dt.now(fin_lot.tzinfo)).total_seconds()) + 1))
+    return attente
+
+
 def _boite_du_contact(site: str, email_contact: str, today: _date,
                       usage: str | None = None) -> dict | None:
     """La boîte d'envoi de CE contact — la même à chaque fois (décision du 2026-08-23).
@@ -793,7 +849,7 @@ def _secondes_depuis_dernier_envoi(mailbox: str) -> float | None:
         return (time.time() - dernier) if dernier is not None else None
 
 
-def _cadence(restants: int) -> tuple[int, int]:
+def _cadence(restants: int, fin=None) -> tuple[int, int]:
     """L'écart à observer entre deux envois, en secondes : (min, max) pour le tirage.
 
     On étale ce qui reste sur le temps qui reste. À 14h avec 36 emails et une fenêtre qui
@@ -810,6 +866,8 @@ def _cadence(restants: int) -> tuple[int, int]:
     maintenant = _dt.now(ZoneInfo(da.SEND_TZ))
     h, m = (int(x) for x in da.SEND_END.split(":"))
     fin_fenetre = maintenant.replace(hour=h, minute=m, second=0, microsecond=0)
+    if fin is not None:
+        fin_fenetre = min(fin_fenetre, fin)
     secondes = max(0, (fin_fenetre - maintenant).total_seconds())
     if restants <= 1 or secondes <= 0:
         return (ECART_MIN_LOT, ECART_MIN_LOT * 2)
@@ -824,8 +882,12 @@ def send_batch(campaign_id: str, subject: str, html_str: str, recipients: list[d
                site: str = SITE_DEFAULT, utm_campaign: str | None = None,
                pace: tuple[int, int] | None = None,
                on_sent: Callable[[dict], None] | None = None,
-               suivi_ouverture: bool = True, usage: str | None = None) -> dict:
+               suivi_ouverture: bool = True, usage: str | None = None,
+               fin_lot=None) -> dict:
     """Lot de cold emails avec rotation des boîtes + pause aléatoire entre envois.
+
+    `fin_lot` (datetime avec fuseau) : l'heure à laquelle ce lot rend la main, pour que les
+    campagnes du jour se partagent la fenêtre au lieu que la première la prenne entière.
 
     `recipients` : emails (str) ou dicts contacts ({email, prenom?, nom?}).
     `on_sent` : appelé avec le contact juste après chaque envoi réussi. Permet à
@@ -864,45 +926,56 @@ def send_batch(campaign_id: str, subject: str, html_str: str, recipients: list[d
             print(f"[maildoso] reprise {campaign_id} : {skipped} destinataire(s) déjà servi(s), ignoré(s)")
     else:
         skipped = 0
-    for i, it in enumerate(items):
-        # Second rideau : un destinataire ne doit JAMAIS emporter le lot. `send_email` rend
-        # normalement un dictionnaire, mais une panne imprévue (verrou, réseau, gabarit
-        # tordu) y lèverait — et le 2026-08-24 c'est exactement ce qui a arrêté l'envoi du
-        # matin à 29 emails sur 80. On isole donc chaque contact.
-        # L'écart par boîte se vérifie AVANT d'écrire, jamais après. Posé après l'envoi,
-        # il ne retardait que le SUIVANT : deux messages pouvaient partir de la même
-        # adresse à vingt secondes d'intervalle, puis attendre — exactement la rafale
-        # qu'il devait interdire. C'est `send_email` qui applique la règle maintenant,
-        # parce que c'est lui qui sait quelle boîte va servir.
-        for _essai in range(2):
-            try:
-                res = send_email(it["email"], subject, text=text, html=html_str, site=site,
-                                 suivi_ouverture=suivi_ouverture, usage=usage,
-                                 campaign_id=campaign_id, contact=it,
-                                 to_name=f"{it.get('prenom', '')} {it.get('nom', '')}".strip() or None)
-            except Exception as e:  # noqa: BLE001
-                print(f"[maildoso] {it['email']} : envoi interrompu "
-                      f"({type(e).__name__}: {str(e)[:140]}) — on passe au suivant", flush=True)
-                res = {"ok": False, "error": f"{type(e).__name__}: {e}"[:200]}
-            # Reporté parce que TOUTES les boîtes qui ont encore de la place sont dans leur
-            # pause de cadence (08/10) : on attend la première qui se libère et on réessaie
-            # CE contact. Sans ça, un lot qui démarrait juste après un autre sautait tous
-            # ses contacts en une seconde (49 garagistes le 08/10) et cédait sa place.
-            if res.get("reporte") and _essai == 0:
-                attente = _attente_cadence(site, usage)
-                if attente:
-                    time.sleep(attente)
-                    continue
+    # File du jour (21/10/2026). Avant, un contact dont la boîte attitrée venait d'écrire (pause de
+    # 4 min) partait au lendemain : `_attente_cadence` n'attendait que si TOUTES les boîtes étaient en
+    # pause, alors qu'un contact déjà lié n'a le droit qu'à SA boîte. Avec 4 boîtes, 3 sont en pause à
+    # tout instant : ~75 % des contacts étaient reportés (116 sur 159 garagistes le 21/10) et la
+    # plateforme plafonnait à ~77 envois/jour pour ~125 autorisés. Désormais un contact dont la boîte
+    # a encore de la place mais est en pause est REMIS EN FILE et repart dans la journée ; seul un
+    # contact dont la boîte est pleine (ou au repos) attend demain.
+    file_attente = list(items)
+    differes: list[dict] = []
+    fin_tranche = hors_fenetre = 0
+    # La remise en file ne vaut que pour un LOT DE CAMPAGNE (cron, hors de l'API) : un BAT part
+    # d'une route de l'API, et attendre jusqu'à 4 min la boîte attitrée y gèlerait le serveur
+    # (pixel, clics, écrans) — revue du 21/10/2026, défaut bloquant n°1.
+    try:
+        import fenetre_envoi as _fe
+        file_du_jour = _fe.est_lot_de_campagne(campaign_id)
+    except Exception:  # noqa: BLE001
+        file_du_jour = False
+    while file_attente or differes:
+        if not file_attente:
+            # Un tour complet n'a laissé que des contacts en attente de LEUR boîte : on attend
+            # la première qui se libère, puis on rejoue la file.
+            if _toutes_pleines(site) or _echeance_passee(fin_lot):
+                reportes.extend(it["email"] for it in differes)
+                break
+            time.sleep(_attente_boites_des(site, differes, usage, fin_lot))
+            file_attente, differes = differes, []
+            continue
+        if _echeance_passee(fin_lot):
+            # La part de journée de cette campagne est écoulée : la suivante prend le relais,
+            # ceux-ci repartent au prochain lot (aucune affinité n'est perdue).
+            fin_tranche = len(file_attente) + len(differes)
+            reportes.extend(it["email"] for it in file_attente + differes)
             break
+        it = file_attente.pop(0)
+        # Second rideau : un destinataire ne doit JAMAIS emporter le lot (voir 2026-08-24).
+        # L'écart par boîte se vérifie dans `send_email`, AVANT d'écrire.
+        try:
+            res = send_email(it["email"], subject, text=text, html=html_str, site=site,
+                             suivi_ouverture=suivi_ouverture, usage=usage,
+                             campaign_id=campaign_id, contact=it,
+                             to_name=f"{it.get('prenom', '')} {it.get('nom', '')}".strip() or None)
+        except Exception as e:  # noqa: BLE001
+            print(f"[maildoso] {it['email']} : envoi interrompu "
+                  f"({type(e).__name__}: {str(e)[:140]}) — on passe au suivant", flush=True)
+            res = {"ok": False, "error": f"{type(e).__name__}: {e}"[:200]}
         if res.get("ok"):
             sent += 1
             sent_emails.append(it["email"])
-            # La boîte qui a RÉELLEMENT écrit, transmise au callback par le contact.
-            # Sans elle, le journal PostgreSQL enregistre l'envoi sans expéditeur — et
-            # `expediteur.envoyes_aujourdhui`, qui compte par boîte, rend 0 pour tout le
-            # monde. Conséquence vécue le 2026-08-24 : le plafond de 40/jour/boîte n'était
-            # PAS appliqué, et les 29 envois du matin sont tous partis de la même adresse
-            # au lieu d'être répartis sur quatre.
+            # La boîte qui a RÉELLEMENT écrit, transmise au callback (compteur par boîte, 24/08).
             it["_mailbox"] = res.get("mailbox")
             if on_sent:
                 try:
@@ -910,36 +983,46 @@ def send_batch(campaign_id: str, subject: str, html_str: str, recipients: list[d
                 except Exception as e:  # noqa: BLE001
                     print(f"[maildoso] on_sent({it['email']}) a échoué : {e}")
         elif res.get("reporte"):
-            # La boîte attitrée de ce contact est pleine. On ne change PAS d'expéditeur
-            # (c'est tout l'intérêt de l'affinité), on passe au suivant. Le lot ne
-            # s'arrête que si plus AUCUNE boîte n'a de place — sinon la première boîte
-            # remplie stopperait l'envoi des trois autres.
-            reportes.append(it["email"])
-            if _toutes_pleines(site):
-                exhausted = True
+            motif = res.get("error") or ""
+            if motif.startswith("hors fenêtre"):
+                hors_fenetre = 1 + len(file_attente) + len(differes)
+                reportes.extend([it["email"]] + [x["email"] for x in file_attente + differes])
                 break
+            if file_du_jour and _boite_a_de_la_place(site, it["email"], usage):
+                differes.append(it)            # sa boîte est en pause de cadence : plus tard aujourd'hui
+            else:
+                reportes.append(it["email"])   # sa boîte est pleine ou au repos : demain
+                if _toutes_pleines(site):
+                    exhausted = True
+                    reportes.extend(x["email"] for x in file_attente + differes)
+                    break
             continue          # rien n'est parti : pas de pause à observer
         elif res.get("refuse"):
             refuses.append({"email": it["email"], "motif": res.get("error")})
-            continue          # rien n'est parti : pas de pause à observer
+            continue
         else:
             errors.append({"email": it["email"], "error": res.get("error")})
             if "aucune boîte active" in (res.get("error") or ""):
                 exhausted = True
                 break
-        if i < len(items) - 1:
-            # L'écart est recalculé à CHAQUE tour : la fenêtre se referme pendant le lot,
-            # et un intervalle figé au départ finirait par déborder l'heure de fermeture.
-            bas, haut = pace or _cadence(len(items) - i - 1)
+        if file_attente or differes:
+            # Le rythme se cale sur ce que les boîtes peuvent ENCORE envoyer (pas sur la longueur
+            # de la liste, qui contient des contacts qui n'auraient pas pu partir aujourd'hui).
+            a_venir = min(len(file_attente) + len(differes), max(1, _capacite_restante(site, usage)))
+            bas, haut = pace or _cadence(a_venir, fin_lot)
             time.sleep(max(1, random.randint(bas, max(bas, haut))))
     if refuses:
         print(f"[maildoso] {campaign_id} : {len(refuses)} destinataire(s) REFUSÉ(S) — "
               f"message incomplet. Premier : {refuses[0]}", flush=True)
     if reportes:
+        pleins = len(reportes) - fin_tranche - hors_fenetre
         print(f"[maildoso] {campaign_id} : {len(reportes)} destinataire(s) reporté(s) — "
-              f"boîte attitrée pleine", flush=True)
+              + " · ".join(x for x in (f"{pleins} boîte attitrée pleine" if pleins else "",
+                                       f"{fin_tranche} fin de la tranche horaire de la campagne" if fin_tranche else "",
+                                       f"{hors_fenetre} fenêtre d'envoi fermée" if hors_fenetre else "") if x),
+              flush=True)
     out = {"ok": sent > 0 or not errors, "sent": sent, "sent_emails": sent_emails,
-           "reportes": len(reportes), "refuses": refuses[:20], "nb_refuses": len(refuses),
+           "reportes": len(reportes), "fin_tranche": fin_tranche, "refuses": refuses[:20], "nb_refuses": len(refuses),
            "skipped": skipped, "errors": errors[:10]}
     if exhausted:
         out["exhausted"] = True

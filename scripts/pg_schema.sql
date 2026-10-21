@@ -199,10 +199,11 @@ CREATE OR REPLACE VIEW v_contact_engagement AS
 SELECT contact_id,
        max(occurred_at) FILTER (WHERE event_type = 'sent')  AS last_sent_at,
        count(*)         FILTER (WHERE event_type = 'sent')  AS sends,
-       count(*)         FILTER (WHERE event_type = 'open')  AS opens,
-       count(*)         FILTER (WHERE event_type = 'click') AS clicks,
-       max(occurred_at) FILTER (WHERE event_type = 'open')  AS last_open_at,
-       max(occurred_at) FILTER (WHERE event_type = 'click') AS last_click_at
+       -- Robots exclus (scripts/robots_suivi.py, 21/10/2026) : scanner Gmail, antivirus d'entreprise.
+       count(*)         FILTER (WHERE event_type = 'open'  AND COALESCE(meta->>'verdict', '') <> 'robot') AS opens,
+       count(*)         FILTER (WHERE event_type = 'click' AND COALESCE(meta->>'verdict', '') <> 'robot') AS clicks,
+       max(occurred_at) FILTER (WHERE event_type = 'open'  AND COALESCE(meta->>'verdict', '') <> 'robot') AS last_open_at,
+       max(occurred_at) FILTER (WHERE event_type = 'click' AND COALESCE(meta->>'verdict', '') <> 'robot') AS last_click_at
 FROM email_events
 WHERE contact_id IS NOT NULL
 GROUP BY contact_id;

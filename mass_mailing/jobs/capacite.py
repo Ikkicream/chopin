@@ -24,7 +24,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from infra import pg  # noqa: E402
+from infra import mx, pg  # noqa: E402
 
 PARIS = ZoneInfo("Europe/Paris")
 FENETRE_ENVOI = (8, 22)          # Camille, 27/09 : Mass Email envoie de 8h à 22h
@@ -37,9 +37,21 @@ PROFILS = {
     "gmail": (100, 300, 1.15), "microsoft": (50, 150, 1.10), "yahoo": (50, 100, 1.10),
     "orange": (40, 100, 1.10), "laposte": (40, 100, 1.10), "free": (40, 100, 1.10), "sfr": (40, 100, 1.10),
     "icloud": (40, 100, 1.10), "bouygues": (40, 100, 1.10), "gmx": (40, 100, 1.10), "autres": (100, 150, 1.15),
+    # Domaines pro rangés par leur VRAI serveur (infra/mx.py, 21/10/2026) : départ prudent (source § 9).
+    "google_pro": (50, 150, 1.10), "microsoft_pro": (50, 150, 1.10), "passerelle": (40, 100, 1.10), "ovh": (40, 100, 1.10),
 }
 NOMS = {"gmail": "Gmail", "microsoft": "Outlook / Hotmail", "yahoo": "Yahoo / AOL", "orange": "Orange", "laposte": "La Poste",
-        "free": "Free", "sfr": "SFR", "icloud": "iCloud", "bouygues": "Bouygues", "gmx": "GMX", "autres": "Autres (B2B…)"}
+        "free": "Free", "sfr": "SFR", "icloud": "iCloud", "bouygues": "Bouygues", "gmx": "GMX", "autres": "Autres (B2B…)",
+        "google_pro": "Google Workspace (pro)", "microsoft_pro": "Microsoft 365 (pro)",
+        "passerelle": "Passerelles de sécurité (pro)", "ovh": "OVH (pro)"}
+
+
+def charger_mx() -> None:
+    """Familles de serveurs des domaines pro en mémoire (sinon tout domaine pro reste « autres »)."""
+    try:
+        mx.charger()
+    except Exception:  # noqa: BLE001 — sans cache, on retombe sur « autres » comme avant
+        pass
 
 
 def groupe_de(domaine: str) -> str:
@@ -65,7 +77,8 @@ def groupe_de(domaine: str) -> str:
         return "bouygues"
     if base == "gmx":
         return "gmx"
-    return "autres"
+    # Domaine pro : sa famille de serveur si on l'a résolue (cache mémoire, jamais de réseau ici).
+    return mx.famille(d) or "autres"
 
 
 # ── Taxonomie SMTP (source § 6.4) ─────────────────────────────────────────────
@@ -79,11 +92,15 @@ _PLEINE = re.compile(r"mailbox full|over ?quota|quota exceeded|4\.2\.2|5\.2\.2|i
 _GRIS = re.compile(r"greylist|graylist|try again in", re.I)
 _OCCUPE = re.compile(r"service (not )?available|busy|4\.3\.\d|4\.4\.\d|connection|timed? ?out", re.I)
 _CONTENU = re.compile(r"content|url|link|message (was )?rejected as|5\.7\.0.*(content|url)", re.I)
+# Conseil type que Resend colle à CHAQUE rebond (« …negative impact on your reputation as a sender ») :
+# le mot « reputation » faisait passer un rebond banal pour un refus anti-spam. Le 21/10/2026 à 12 h 14,
+# 3 rebonds « Permanent General » ont mis en pause toutes les adresses B2B de Zylio.
+_CONSEIL_RESEND = re.compile(r"(We recommend|Sending messages to addresses)[^.]*\.", re.I)
 
 
 def classer_reponse(etat: str, code: int | None, texte: str) -> str:
     """accepted / transient_* / permanent_* (fonction PURE)."""
-    t = texte or ""
+    t = _CONSEIL_RESEND.sub("", texte or "")
     if etat == "accepted" or (code and 200 <= code < 300):
         return "accepted"
     temporaire = etat in ("deferred", "soft_bounce") or (code is not None and 400 <= code < 500)
@@ -158,6 +175,26 @@ def analyser_evenement(event_type: str, p: dict) -> dict | None:
 EVENEMENTS_RESEND = ("email.delivered", "email.delivery_delayed", "email.bounced")
 
 
+# Types de rebond Resend (ceux d'Amazon SES, sur lequel Resend s'appuie) → taxonomie § 6.4 (21/10/2026).
+# Plus fiable que le texte : « Permanent General » = refus SANS motif, jamais un refus anti-spam.
+_TYPES_RESEND = {
+    ("permanent", "noemail"): "permanent_invalid_recipient",
+    ("permanent", "suppressed"): "permanent_invalid_recipient",
+    ("permanent", "onaccountsuppressionlist"): "permanent_invalid_recipient",
+    ("permanent", "general"): "permanent_unknown",
+    ("transient", "mailboxfull"): "transient_mailbox_full",
+    ("transient", "general"): "transient_unknown",
+    ("transient", "contentrejected"): "permanent_content_or_url",
+    ("transient", "attachmentrejected"): "permanent_content_or_url",
+    ("transient", "messagetoolarge"): "permanent_content_or_url",
+}
+
+
+def categorie_resend(type_: str | None, sous_type: str | None) -> str | None:
+    """Fonction PURE : catégorie d'un rebond Resend d'après son type, None si inconnu (on lit le texte)."""
+    return _TYPES_RESEND.get(((type_ or "").lower(), (sous_type or "").replace(" ", "").lower()))
+
+
 def analyser_evenement_resend(event_type: str, p: dict, event_id: str) -> dict | None:
     """Une réponse SMTP normalisée à partir d'un événement Resend (fonction PURE)."""
     if event_type not in EVENEMENTS_RESEND:
@@ -180,7 +217,8 @@ def analyser_evenement_resend(event_type: str, p: dict, event_id: str) -> dict |
     return {"event_id": event_id, "at": d.get("created_at") or p.get("created_at"), "sending_ip": "resend",
             "identite": identite, "flux": "market", "domaine_dest": dest.rsplit("@", 1)[-1] if "@" in dest else "",
             "mx": None, "zone_sweego": None, "etat": etat, "code": c or code, "code_etendu": etendu,
-            "categorie": classer_reponse(etat, c or code, texte), "reponse": texte[:400]}
+            "categorie": (categorie_resend(b.get("type"), b.get("subType")) if event_type == "email.bounced" else None)
+                         or classer_reponse(etat, c or code, texte), "reponse": texte[:400]}
 
 
 def _ingerer_resend(limite: int) -> int:
@@ -214,6 +252,7 @@ def _client() -> bool:
 
 
 def ingerer(limite: int = 5000) -> int:
+    charger_mx()
     if _client():
         return _ingerer_resend(limite)
     dernier = pg.valeur("SELECT COALESCE(max(webhook_id), 0) FROM smtp_reponses") or 0
@@ -335,6 +374,7 @@ def _domaines_du_groupe(f: dict) -> list[str]:
 
 
 def evaluer() -> int:
+    charger_mx()
     maintenant = datetime.now(timezone.utc)
     aujourd_hui = maintenant.astimezone(PARIS).date()
     files = pg.lignes("""SELECT DISTINCT sending_ip, identite, flux, groupe FROM smtp_reponses
@@ -405,6 +445,7 @@ def max_aujourdhui(f: dict) -> int:
 
 def tableau() -> dict:
     """Onglet « Capacité » : par IP d'envoi (et domaine d'identité), le total ; par messagerie, le détail."""
+    charger_mx()
     files = pg.lignes("SELECT * FROM capacite_files ORDER BY sending_ip, identite, groupe")
     envoyes_auj = {(x["sending_ip"], x["identite"], x["flux"], x["groupe"]): x["n"] for x in pg.lignes(
         """SELECT sending_ip, identite, flux, groupe, count(*) n FROM smtp_reponses

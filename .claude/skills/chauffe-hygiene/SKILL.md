@@ -27,7 +27,12 @@ description: Carnet VIVANT de chauffe (warm-up IP / domaine / adresse) et d'hygi
 | Freinage | 4xx de limitation → débit ÷ 2 ; différés > 5 % (1 h) ou rebonds durs > 2 % (24 h) → × 0,7 | idem |
 | Pause | Plaintes > 0,3 % ou ≥ 2 refus critiques (politique / spam / auth) en 24 h → pause, reprise à 50 % après 48 h | idem |
 | Fenêtre | Client : lun-ven 9 h-18 h étalé (réglable par campagne) ; interne : 8 h-22 h | `envoi.fenetre` |
-| Priorité | Messageries qui ouvrent ≥ 5 % à plein débit, les autres à 30 % ; < 3 % restent à 30 % | `routage.planifier` |
+| Priorité | Messageries qui ouvrent ≥ 5 % (ouvertures **humaines**, plus le taux brut depuis le 21/10) à plein débit, les autres à 30 % ; < 3 % restent à 30 % | `routage.planifier`, `_taux_par_groupe` |
+| Files pro | Domaines pro rangés par leur VRAI serveur (MX) : Google Workspace, Microsoft 365, passerelles (Proofpoint, Mimecast…), OVH, autres | `infra/mx.py`, `capacite.groupe_de` |
+| Placement | File « spam probable » (0 humain, ou < 30 % du taux humain des autres, ≥ 50 livrés sur 7 j) → **sonde 2 mails/vague**, servie en premier | `jobs/placement.py` |
+| Vague | ≤ 10 % par domaine destinataire ; une file ≤ 2 × sa part de la réserve ; domaines déjà lus et adresses à faible risque d'abord | `routage.choisir`, `plafonds_equilibre`, `_ordre_de_passage` |
+| Domaine coupé | 1 plainte, ou ≥ 3 rebonds définitifs faisant ≥ 10 % de ses envois | `routage.domaines_a_bloquer` |
+| Avant chaque vague | Bilan de la vague d'avant dans le journal (`routage.analyse`) | `routage.analyser_vague_precedente` |
 
 Interdits à vie : warm-up synthétique (Heatwave & co.), envoi groupé (1 destinataire = 1 mail).
 
@@ -57,6 +62,20 @@ Les clics suivent la même logique (verdict anti-robots `clicks.verdict`, skill 
 ### L2 — 20/10/2026 · Kick off Zylio · preuve MOYENNE (à confirmer)
 - Domaines pro 23 humains sûrs / 388 livrés ; adresses perso (Gmail, Orange, SFR, Yahoo) 1 / 83.
 - Domaines à 1 seul contact ouvrent plus que les réseaux (5+ contacts) — écart non significatif sur 472 envois.
+### L3 — 21/10/2026 · Kick off Zylio, premiers clics suivis (Resend) · preuve FORTE
+- 33 clics en 20 à 80 s après la livraison, 17 destinataires (Century 21, Nexity, Foncia…) : **100 % robots**.
+- Microsoft 4.251.36.x visite TOUS les liens, désinscription comprise, et sa signature navigateur est un Windows ordinaire :
+  seule l'IP (whois MSFT) le trahit. Règles ajoutées dans `jobs/clics.py` : IP de centre de données ; contenu + désinscription
+  dans la même visite. La visite du lien de désinscription ne désinscrit pas (confirmation requise) : 0 perte.
+- Conséquence : un « clic » B2B n'est un signal que s'il vient d'une box / d'un réseau d'entreprise, plusieurs minutes après.
+### L4 — 21/10/2026 · Kick off Zylio, après-midi tout Gmail · preuve FORTE
+- 456 mails vers Gmail en un après-midi : **2 vraies ouvertures sur 501 livrés (0,4 %)** contre 5,8 % ailleurs ; le robot Gmail
+  (IP Google 66.249 / 74.125, « Chrome/42 ») ouvre chaque mail **3 s** après la livraison. Mail test de Camille : livré, introuvable hors Spam.
+- Google Workspace (orpi.com…) : 1,0 % → même filtre, même verdict. Orange 11,6 %, OVH 12,3 %, passerelles 6,8 % : boîte probable.
+- Causes côté moteur : (1) priorité sur l'ouverture brute (le robot Gmail = 18 %) ; (2) les agences B2B en PAUSE depuis 12 h 14
+  car le conseil type de Resend contient « reputation » → lu comme refus anti-spam ; (3) aucune règle par domaine.
+- Conséquence : un fournisseur se juge à ses ouvertures humaines comparées aux autres, jamais au brut ; un rebond Resend se classe
+  par son type (`categorie_resend`), jamais par les mots de son texte.
 ### À vérifier
 - PIRAINO (interne, Sweego) : Gmail 87 % « humain » selon la règle des 60 s → impossible ; Sweego ne donne pas l'IP
   de l'ouverture : chercher ce qui ouvre (proxy Gmail qui précharge ?) avant toute leçon B2C.

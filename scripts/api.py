@@ -3769,7 +3769,7 @@ async def api_emelia_webhook(request: Request):
 
 
 @app.get("/api/track/open")
-async def api_track_open(t: str = ""):
+async def api_track_open(t: str = "", request: Request = None):
     """Pixel de tracking d'ouverture (public). Résout le token → email et enregistre
     la date d'ouverture la plus récente dans le pool. Retourne toujours un GIF 1×1."""
     from fastapi.responses import Response
@@ -3781,10 +3781,18 @@ async def api_track_open(t: str = ""):
     from starlette.background import BackgroundTask
     return Response(content=_GIF, media_type="image/gif",
                     headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
-                    background=BackgroundTask(_enregistrer_ouverture, t) if t else None)
+                    background=BackgroundTask(_enregistrer_ouverture, t, *_qui_appelle(request)) if t else None)
 
 
-def _enregistrer_ouverture(t: str) -> None:
+def _qui_appelle(request: Request | None) -> tuple[str, str]:
+    """(IP réelle, logiciel) du chargement du pixel ou du clic — pour séparer les personnes des
+    robots (scripts/robots_suivi.py, 21/10/2026). Avant, seule l'heure était gardée."""
+    if request is None:
+        return "", ""
+    return _real_ip(request), request.headers.get("user-agent", "")
+
+
+def _enregistrer_ouverture(t: str, ip: str = "", ua: str = "") -> None:
     """Effet d'un pixel d'ouverture, hors du chemin de la réponse (voir api_track_open)."""
     if t:
         try:
@@ -3797,9 +3805,14 @@ def _enregistrer_ouverture(t: str) -> None:
                 site = info.get("site") or "lcr"
                 canal = info.get("channel") or "maildoso"
                 try:
-                    _cpb.record_engagement(site, email, "open", canal)
-                    # Pixel maison : c'est notre propre lien, pas un relais Sweego — pas
-                    # de drapeau proxy à transmettre, le défaut convient.
+                    meta = None
+                    try:
+                        import robots_suivi
+                        meta = robots_suivi.evaluer("open", email, ip, ua)
+                    except Exception as _rs:  # noqa: BLE001 — sans verdict, l'ouverture compte comme avant
+                        print(f"[track][open] verdict indisponible : {_rs}")
+                    _cpb.record_engagement(site, email, "open", canal,
+                                           proxy=bool(meta and meta["verdict"] != "humain"), meta=meta)
                 except Exception as _err:
                     # `contacts.duckdb` n'accepte qu'UN écrivain : tout batch qui la tient
                     # (nettoyage nocturne, enrichissement, import) fait échouer cette
@@ -3808,7 +3821,7 @@ def _enregistrer_ouverture(t: str) -> None:
                     # pixel renvoyant 200 et personne pour s'en apercevoir. On la dépose
                     # dans la file de secours, `verrou_watchdog.py` la rejouera.
                     import engagement_spool as _spool
-                    _spool.deposer(site, email, "open", canal)
+                    _spool.deposer(site, email, "open", canal, meta=meta)
                     print(f"[track][open] différée (base occupée) : {_err}")
         except Exception as _e:
             print(f"[track][open] {_e}")
@@ -3843,18 +3856,33 @@ async def api_sweego_click(t: str = "", request: Request = None):
     # exécutée juste après l'envoi du 302 (thread de Starlette) : rien n'est perdu.
     from starlette.background import BackgroundTask
     return RedirectResponse(dest, status_code=302,
-                            background=BackgroundTask(_enregistrer_clic, email, site, campaign_id, info))
+                            background=BackgroundTask(_enregistrer_clic, email, site, campaign_id, info,
+                                                      *_qui_appelle(request)))
 
 
-def _enregistrer_clic(email: str, site: str, campaign_id: str, info: dict) -> None:
+def _enregistrer_clic(email: str, site: str, campaign_id: str, info: dict,
+                      ip: str = "", ua: str = "") -> None:
     """Effets d'un clic de tracking, hors du chemin de la redirection (voir api_sweego_click)."""
+    meta = None
+    try:
+        import robots_suivi
+        meta = robots_suivi.evaluer("click", email, ip, ua)
+        meta["url"] = (info.get("dest_url") or "")[:300]
+    except Exception as _rs:  # noqa: BLE001
+        print(f"[track][click] verdict indisponible : {_rs}")
     # Table comportementale : clic (implique aussi ouverture), date la plus récente
     if email and "@" in email:
         try:
             import contacts_pool_backend as _cpb
-            _cpb.record_engagement(site, email, "click", info.get("channel") or "sweego")
+            _cpb.record_engagement(site, email, "click", info.get("channel") or "sweego", meta=meta)
         except Exception as _ee:
             print(f"[track][click] {_ee}")
+
+    # Un robot (antivirus qui visite tous les liens dès la réception) ne fait PAS un lead :
+    # avant le 21/10/2026, chaque clic de scanner passait le contact en « prm » dans le CRM.
+    if meta and meta.get("verdict") == "robot":
+        print(f"[track][click] robot écarté ({meta.get('raison')}) — pas de promotion en lead", flush=True)
+        return
 
     if email and "@" in email:
         try:

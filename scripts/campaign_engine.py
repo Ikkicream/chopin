@@ -565,6 +565,15 @@ def _drop_recently_emailed(contacts: list[dict],
 SILENCE_LOT_MORT_MIN = 30
 
 
+def _lot_termine_aujourdhui(camp: dict, today) -> bool:
+    r = _lire("SELECT lot_termine_at FROM campaigns WHERE legacy_id=%s OR id::text=%s",
+              [camp.get("legacy_id") or camp.get("id"), str(camp.get("id") or camp.get("legacy_id"))])
+    if not r or r[0][0] is None:
+        return False
+    from zoneinfo import ZoneInfo as _Z
+    return r[0][0].astimezone(_Z("Europe/Paris")).date() == today
+
+
 def _lot_abandonne(camp: dict, today) -> bool:
     """Le lot du jour a-t-il été interrompu au lieu d'aller au bout ?
 
@@ -585,6 +594,11 @@ def _lot_abandonne(camp: dict, today) -> bool:
     try:
         reste = (camp.get("target_size") or 0) - (camp.get("sent_count") or 0)
         if reste <= 0:
+            return False
+        # Un lot arrêté NORMALEMENT (fin de sa tranche horaire, boîtes pleines) n'est pas mort :
+        # sans ce marqueur, 30 min de silence après la fin de tranche le faisaient passer pour
+        # abandonné et le rouvraient sans tranche ni part (revue du 21/10/2026, n°3).
+        if _lot_termine_aujourdhui(camp, today):
             return False
         import journal_pg
         dernier = journal_pg.dernier_envoi_campagne(camp.get("id") or camp.get("legacy_id"))
@@ -627,22 +641,30 @@ def _cloturer_si_stock_epuise(camp: dict, today: _date, dry_run: bool = False) -
     return True
 
 
-def dispatch_campaign(cid: str, today: _date | None = None, dry_run: bool = False) -> dict:
-    """Exécute le lot du jour pour une campagne. Idempotent par jour."""
+def dispatch_campaign(cid: str, today: _date | None = None, dry_run: bool = False,
+                      fin_lot=None, part: int | None = None, relance: bool = False) -> dict:
+    """Exécute le lot du jour pour une campagne. Idempotent par jour.
+
+    `fin_lot` / `part` (21/10/2026) : la tranche de journée et la part de capacité des boîtes que
+    `dispatch_due` attribue à cette campagne. Sans eux (bouton de l'écran), le lot prend tout."""
     today = today or _date.today()
     camp = get_campaign(cid)
     if not camp:
         return {"ok": False, "error": "introuvable"}
     if camp["status"] not in ACTIVE_STATUSES:
         return {"ok": False, "error": f"statut {camp['status']} (pas dispatchable)"}
-    if camp.get("last_dispatch_day") == today.isoformat() and not _lot_abandonne(camp, today):
+    # `relance` : seconde passe de `dispatch_due` pour une campagne arrêtée par la fin de SA tranche
+    # alors qu'il reste du temps et de la place (sa part est alors bornée par l'appelant).
+    if camp.get("last_dispatch_day") == today.isoformat() and not relance and not _lot_abandonne(camp, today):
         return {"ok": False, "error": "déjà dispatché aujourd'hui", "skipped": True}
     if str(camp.get("schedule_start", ""))[:10] > today.isoformat():
         return {"ok": False, "error": "pas encore commencé", "skipped": True}
 
     allowance = _todays_allowance(camp, today)
     remaining = (camp["target_size"] or 0) - (camp["sent_count"] or 0)
-    n = min(allowance, remaining)
+    n = min(allowance, remaining) if not relance else remaining
+    if part is not None:
+        n = min(n, part)
     if n <= 0:
         if remaining <= 0:
             set_status(cid, "done")
@@ -735,10 +757,12 @@ def dispatch_campaign(cid: str, today: _date | None = None, dry_run: bool = Fals
     # est propre au process. C'est ce marqueur qui rend le dispatch idempotent par jour.
     # Pour reprendre volontairement un lot interrompu le jour même : `reconcile` puis
     # remise à NULL de last_dispatch_day.
-    _ecrire("UPDATE campaigns SET last_dispatch_day=%s, last_dispatch_at=now(), "
+    _ecrire("UPDATE campaigns SET last_dispatch_day=%s, last_dispatch_at=now(), lot_termine_at=NULL, "
             "status='running' WHERE legacy_id=%s", [today, cid])
 
-    sent = _send_batch(camp, contacts, emails, today)
+    sent = _send_batch(camp, contacts, emails, today, fin_lot=fin_lot)
+    # Fin NORMALE du lot (y compris fin de tranche) : `_lot_abandonne` ne le rouvrira pas.
+    _ecrire("UPDATE campaigns SET lot_termine_at=now() WHERE legacy_id=%s", [cid])
     if not sent.get("ok"):
         set_status(cid, "running", error=sent.get("error"))
         if not sent.get("sent"):
@@ -756,7 +780,8 @@ def dispatch_campaign(cid: str, today: _date | None = None, dry_run: bool = Fals
     _ecrire("UPDATE campaigns SET sent_count=%s, status=%s, last_dispatch_at=now(), "
             "last_dispatch_day=%s, last_error=NULL WHERE legacy_id=%s",
             [new_sent, "done" if done else "running", today, cid])
-    return {"ok": True, "sent": sent.get("sent", 0), "total_sent": new_sent, "done": done}
+    return {"ok": True, "sent": sent.get("sent", 0), "total_sent": new_sent, "done": done,
+            "prevu": n, "fin_tranche": sent.get("fin_tranche", 0)}
 
 
 # ── Dispatch en tâche de fond ──────────────────────────────────────────────────
@@ -819,7 +844,8 @@ def dispatch_in_background(cid: str, today: _date | None = None) -> dict:
             "note": "envoi lancé en tâche de fond — suivre l'avancement sur sent_count"}
 
 
-def _send_batch(camp: dict, contacts: list[dict], emails: list[str], today: _date) -> dict:
+def _send_batch(camp: dict, contacts: list[dict], emails: list[str], today: _date,
+                fin_lot=None) -> dict:
     """Envoi d'un lot via le canal de la campagne."""
     channel = camp["channel"]
     site = camp["site_code"]
@@ -1048,7 +1074,7 @@ def _send_batch(camp: dict, contacts: list[dict], emails: list[str], today: _dat
                             site=site, utm_campaign=utm_campaign, on_sent=_on_sent,
                             # Les campagnes ad hoc n'empruntent jamais les adresses
                             # réservées aux scénarios Mozart, et réciproquement.
-                            usage="adhoc")
+                            usage="adhoc", fin_lot=fin_lot)
         if not res.get("ok"):
             return res
         # Filet : reprend UNIQUEMENT les contacts dont le marquage a échoué dans le
@@ -1105,18 +1131,68 @@ def dispatch_due(today: _date | None = None) -> dict:
     # File d'attente : la campagne la plus proche de la fin passe d'abord, les suivantes
     # prennent la capacité restante des boîtes — et toute la place quand elle se termine
     # (Camille, 06/10 : « quand opticien est fini, passer aux autres automatiquement »).
-    ids = [r[0] for r in _lire(
-        "SELECT COALESCE(legacy_id, id::text) FROM campaigns "
+    lignes = _lire(
+        "SELECT COALESCE(legacy_id, id::text), site_code, channel, last_dispatch_day FROM campaigns "
         "WHERE status IN ('scheduled','running') AND schedule_start <= %s "
         "ORDER BY GREATEST(COALESCE(target_size,0) - COALESCE(sent_count,0), 0), created_at",
-        [today])]
+        [today])
+    ids = [r[0] for r in lignes]
+    infos = {r[0]: {"site": r[1], "canal": r[2], "fait": str(r[3] or "")[:10] == today.isoformat()} for r in lignes}
     results = []
+    # Partage de la journée (21/10/2026). Chaque lot étalait SA liste jusqu'à 17:59 : la première
+    # campagne occupait la journée, la dernière (« Agences marketing ») arrivait à 18:00 et n'a
+    # jamais rien envoyé du 06 au 21/10. Désormais chaque campagne restante reçoit une tranche
+    # égale du temps qui reste et une part égale de ce que les boîtes peuvent encore envoyer ;
+    # ce qu'une campagne ne consomme pas revient aux suivantes (recalcul à chaque tour).
+    import math
+    import deliverability_agent as _da
+    import maildoso_backend as _md
+    from datetime import datetime as _dtm
+    from zoneinfo import ZoneInfo as _Z
+    _h, _m = (int(x) for x in _da.SEND_END.split(":"))
+    # Seules les campagnes Maildoso pas encore servies aujourd'hui se partagent les boîtes.
+    def _a_servir(c):
+        if infos[c]["canal"] != "maildoso":
+            return False
+        if not infos[c]["fait"]:
+            return True
+        camp = get_campaign(c)
+        return bool(camp and _lot_abandonne(camp, today))
+    a_servir = [c for c in ids if _a_servir(c)]
     for cid in ids:
+        fin_lot = part = None
+        if cid in a_servir:
+            restantes = len(a_servir) - a_servir.index(cid)
+            maintenant = _dtm.now(_Z(_da.SEND_TZ))
+            fin_fenetre = maintenant.replace(hour=_h, minute=_m, second=0, microsecond=0)
+            if fin_fenetre > maintenant:
+                fin_lot = maintenant + (fin_fenetre - maintenant) / restantes
+            capacite = _md._capacite_restante(infos[cid]["site"], "adhoc")
+            part = math.ceil(capacite / restantes) if capacite > 0 else None
         try:
-            results.append({"id": cid, **dispatch_campaign(cid, today)})
+            results.append({"id": cid, "part": part, "fin_lot": fin_lot.strftime("%H:%M") if fin_lot else None,
+                            **dispatch_campaign(cid, today, fin_lot=fin_lot, part=part)})
         except Exception as e:  # noqa: BLE001
             results.append({"id": cid, "ok": False, "error": str(e)})
             set_status(cid, "running", error=str(e))
+    # Seconde passe (revue n°4) : le temps et la place qu'une campagne n'a pas pris (rien à
+    # envoyer, stock vide) reviennent à celles qu'on a arrêtées en fin de tranche — sans jamais
+    # dépasser ce qui leur était PRÉVU aujourd'hui (pas de double palier de montée en charge).
+    a_relancer = [r for r in results if r.get("fin_tranche") and r.get("prevu", 0) > r.get("sent", 0)]
+    for k, r in enumerate(a_relancer):
+        maintenant = _dtm.now(_Z(_da.SEND_TZ))
+        fin_fenetre = maintenant.replace(hour=_h, minute=_m, second=0, microsecond=0)
+        capacite = _md._capacite_restante(infos[r["id"]]["site"], "adhoc")
+        if fin_fenetre <= maintenant or capacite <= 0:
+            break
+        restantes = len(a_relancer) - k
+        part = min(r["prevu"] - r["sent"], math.ceil(capacite / restantes))
+        fin_lot = maintenant + (fin_fenetre - maintenant) / restantes
+        try:
+            r2 = dispatch_campaign(r["id"], today, fin_lot=fin_lot, part=part, relance=True)
+            results.append({"id": r["id"], "relance": True, "part": part, "fin_lot": fin_lot.strftime("%H:%M"), **r2})
+        except Exception as e:  # noqa: BLE001
+            results.append({"id": r["id"], "relance": True, "ok": False, "error": str(e)})
     return {"ok": True, "dispatched": len(ids), "results": results}
 
 

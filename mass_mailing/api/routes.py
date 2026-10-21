@@ -1623,6 +1623,10 @@ def webmails_campagne(campaign_id: str, request: Request):
     et le classement se font dans l'interface (_webmails.ts, testé). Aucune adresse renvoyée."""
     _superadmin(request)
     c = _campagne(campaign_id)
+    # Même définition d'« ouvert » que la carte et le parcours (21/10/2026) : vraies personnes, classées
+    # par IP + logiciel. Sans ces données (Sweego) : la règle des 60 s d'avant.
+    from jobs import placement
+    oc = placement.ouvertures_campagne(campaign_id)
     lignes = pg.lignes(f"""
         SELECT split_part(r.email_normalized, '@', 2) AS domaine,
                count(*) AS sent,
@@ -1631,16 +1635,17 @@ def webmails_campagne(campaign_id: str, request: Request):
                                                                      AND k.verdict = 'robot'))) AS unique_opens,
                -- Ouvertures humaines probables (20/10/2026) : au moins 1 min après la livraison. Sur Zylio,
                -- 89 ouvertures sur 138 tombaient en moins de 60 s : antivirus d'entreprise, pas des lecteurs.
-               count(*) FILTER (WHERE r.opened_at IS NOT NULL AND r.delivered_at IS NOT NULL
+               count(*) FILTER (WHERE CASE WHEN %(mesure)s THEN r.delivered_at IS NOT NULL AND r.id = ANY(%(h)s)
+                                  ELSE r.opened_at IS NOT NULL AND r.delivered_at IS NOT NULL
                                   AND r.opened_at >= r.delivered_at + interval '60 seconds'
-                                  AND NOT EXISTS (SELECT 1 FROM clicks k WHERE k.recipient_id = r.id AND k.verdict = 'robot')) AS opens_humaines,
+                                  AND NOT EXISTS (SELECT 1 FROM clicks k WHERE k.recipient_id = r.id AND k.verdict = 'robot') END) AS opens_humaines,
                count(*) FILTER (WHERE (EXISTS (SELECT 1 FROM suppressions s WHERE s.reason = 'complaint'
                                          AND s.metadata->>'swg_uid' = r.sweego_message_id)
                             OR EXISTS (SELECT 1 FROM webhook_events w WHERE w.event_type ILIKE '%%complaint%%'
                                          AND w.campaign_id = r.campaign_id AND w.email_hash = r.email_hash))) AS complaints
           FROM recipients r
          WHERE r.campaign_id = %(c)s AND r.send_status IN ('submitted', 'delivered', 'bounced')
-         GROUP BY 1 ORDER BY 2 DESC""", {"c": campaign_id})
+         GROUP BY 1 ORDER BY 2 DESC""", {"c": campaign_id, "mesure": oc is not None, "h": list(oc["humains"]) if oc else []})
     return {"campaign": {"id": str(c["id"]), "internal_name": c["internal_name"], "subject": c["subject"],
                           "started_at": c.get("started_at")},
             "domaines": lignes}

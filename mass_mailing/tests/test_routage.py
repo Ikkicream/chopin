@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from jobs.routage import exclusions_auto, planifier, taux_lisse  # noqa: E402
+from jobs.routage import choisir, domaines_a_bloquer, exclusions_auto, plafond_domaine, plafonds_equilibre, planifier, taux_lisse  # noqa: E402
 
 CAP = {"orange": {"debit_heure": 44, "restant_jour": 110, "etat": "warming"},
        "laposte": {"debit_heure": 40, "restant_jour": 100, "etat": "warming"},
@@ -61,6 +61,64 @@ class Exclusion(unittest.TestCase):
 
     def test_sous_le_seuil(self):
         self.assertEqual(exclusions_auto({"gmail": (136, 1)}, {}), {})
+
+
+class PlafondDomaine(unittest.TestCase):
+    """21/10/2026 : 456 mails Gmail en un après-midi. Jamais plus de 10 % d'une vague par domaine."""
+
+    def test_plafond(self):
+        self.assertEqual(plafond_domaine(88), 8)
+        self.assertEqual(plafond_domaine(5), 1)
+
+    def test_gmail_un_seul_domaine_borne_le_reste_va_aux_autres(self):
+        cand = {"gmail": [(i, "gmail.com") for i in range(100)],
+                "autres": [(1000 + i, f"agence{i}.fr") for i in range(200)]}
+        pris = choisir(cand, {"gmail": 88, "autres": 0}, {"gmail": 100, "autres": 100}, ["gmail", "autres"])
+        self.assertEqual(len(pris["gmail"]), 8)
+        self.assertEqual(len(pris["gmail"]) + len(pris["autres"]), 88)
+
+    def test_aucun_domaine_au_dela(self):
+        cand = {"autres": [(i, "orpi.com" if i % 2 else f"d{i}.fr") for i in range(300)]}
+        pris = choisir(cand, {"autres": 80}, {"autres": 100}, ["autres"])["autres"]
+        self.assertEqual(sum(1 for i in pris if i % 2), 8)
+        self.assertEqual(len(pris), 80)
+
+    def test_jamais_au_dela_de_la_capacite(self):
+        cand = {"gmail": [(i, "gmail.com") for i in range(50)], "orange": [(100 + i, "orange.fr") for i in range(50)]}
+        pris = choisir(cand, {"gmail": 40, "orange": 40}, {"gmail": 40, "orange": 40}, ["gmail", "orange"])
+        self.assertEqual((len(pris["gmail"]), len(pris["orange"])), (8, 8))
+
+
+
+class MoteurComplet(unittest.TestCase):
+    """21/10/2026 : spam probable → sonde, équilibre entre files, domaines coupés."""
+
+    def test_spam_probable_en_sonde(self):
+        pl = {"gmail": {"etat": "spam_probable", "motif": "0,4 % contre 5,8 %"}}
+        taux = {"gmail": 0.18, "orange": 0.10}
+        p = {x["groupe"]: x for x in planifier({"gmail": 500, "orange": 100}, taux, CAP, 0.3, None, pl)}
+        self.assertEqual(p["gmail"]["volume"], 2)
+        self.assertEqual(p["gmail"]["priorite"], 2)
+        self.assertIn("SONDE", p["gmail"]["raison"])
+        self.assertTrue(p["gmail"]["sonde"])
+        self.assertEqual(p["orange"]["priorite"], 1)
+
+    def test_equilibre(self):
+        pl = plafonds_equilibre({"autres": 2000, "orange": 150, "gmail": 50}, 88)
+        self.assertEqual(pl["orange"], 12)      # 2 × 6,8 % de 88, arrondi au-dessus
+        self.assertEqual(pl["gmail"], 4)
+        cand = {"orange": [(i, f"o{i}.fr") for i in range(50)], "autres": [(100 + i, f"d{i}.fr") for i in range(200)]}
+        pris = choisir(cand, {"orange": 40, "autres": 48}, {"orange": 40, "autres": 100}, ["orange", "autres"], pl)
+        self.assertEqual(len(pris["orange"]), 12)
+
+    def test_domaines_bloques(self):
+        st = {"orpi.com": {"envoyes": 20, "rebonds": 3, "plaintes": 0}, "foncia.fr": {"envoyes": 80, "rebonds": 3, "plaintes": 0},
+              "x.fr": {"envoyes": 2, "rebonds": 0, "plaintes": 1}}
+        b = domaines_a_bloquer(st, {})
+        self.assertEqual(set(b), {"orpi.com", "x.fr"})
+        self.assertEqual(domaines_a_bloquer(st, b), {})
+        cand = {"autres": [(1, "orpi.com"), (2, "a.fr"), (3, "b.fr")]}
+        self.assertEqual(choisir(cand, {"autres": 3}, {"autres": 3}, ["autres"], None, {"orpi.com"})["autres"], [2, 3])
 
 
 if __name__ == "__main__":

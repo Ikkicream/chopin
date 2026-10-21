@@ -1262,16 +1262,18 @@ NEVER_CONTACTED_FIRST_SQL = "(csh.last_contacted_by_site_at IS NULL) DESC"
 
 def record_engagement(site_code: str, email: str, kind: str, channel: str,
                       at: str | None = None, only_if_null: bool = False,
-                      proxy: bool = False) -> bool:
+                      proxy: bool = False, meta: dict | None = None) -> bool:
     """Enregistre une ouverture ('open') ou un clic ('click') pour un contact,
     quel que soit le canal (emelia/sweego/maildoso). Ne garde que la date LA PLUS
     RÉCENTE. Un clic implique aussi une ouverture. `only_if_null` : ne pose la date
     que si aucune n'existe (utilisé quand la vraie date d'événement est inconnue)."""
     if _pool_pg():
         import pool_ecriture_pg as _pep
-        return _pep.record_engagement(site_code, email, kind, channel, at, only_if_null, proxy)
+        return _pep.record_engagement(site_code, email, kind, channel, at, only_if_null, proxy, meta)
     if kind not in ("open", "click") or not email or "@" not in email:
         return False
+    if (meta or {}).get("verdict") == "robot":
+        return False          # repli DuckDB : un robot ne pose aucune date (voir pool_ecriture_pg)
     at = str(at or _now().isoformat())
     cols = [("last_opened_at", "last_open_channel")]
     if kind == "click":

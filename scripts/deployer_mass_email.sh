@@ -87,7 +87,7 @@ pg.appliquer_schema()
 
 deployer_cheffer() {
   journal "Cheffer : chargement de l'API"
-  en_autoblog "cd $GENESIS/scripts && set -a && . ../.env && set +a && timeout 120 python3 -c 'import api'" >/tmp/deploy_cheffer.log 2>&1 \
+  en_autoblog "cd $GENESIS && set -a && . ./.env && set +a && timeout 120 python3 -c 'import scripts.api'" >/tmp/deploy_cheffer.log 2>&1 \
     || { tail -20 /tmp/deploy_cheffer.log; echec "import scripts/api.py"; }
   en_autoblog "pm2 restart genesis-dashboard" >/dev/null || echec "restart genesis-dashboard"
   sleep 6
