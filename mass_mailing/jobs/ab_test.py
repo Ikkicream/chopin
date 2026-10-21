@@ -9,14 +9,15 @@ Déroulé :
     brouillon    deux versions (A, B), tailles des échantillons, durée en jours, critère
     test         `lancer` : tirage au hasard de taille_a + taille_b destinataires encore en file
                  (`recipients.variante` = 'A' / 'B'), la campagne part avec le message A ;
-                 le routage n'envoie QUE l'échantillon, les autres attendent en file
+                 l'échantillon part en premier, puis le routage CONTINUE sur le reste de la file,
+                 moitié A, moitié B (`ab_suite`) : la chauffe ne s'arrête jamais (Camille, 21/10/2026)
     observation  tout l'échantillon est parti : on attend `duree_jours` À PARTIR DU DERNIER
                  envoi du test (chaque email a donc au moins cette durée pour être ouvert)
     decide       `decider` : scoring, la version gagnante devient LE message de la campagne,
                  le routage reprend le reste de la file avec elle (même warm-up, même fenêtre)
 
 Le circuit d'envoi n'est pas dupliqué : le routage et `envoi.envoyer_lot` restent les seuls à
-envoyer ; ils demandent ici quel message envoyer à qui (`contenus`) et qui retenir (`retenir`).
+envoyer ; ils demandent ici quel message envoyer à qui (`contenus`) et si un test tourne (`en_cours`).
 
 Scoring (`scorer`) : taux du critère choisi (ouvertures ou clics / délivrés), moins une pénalité
 pour les signaux négatifs (désinscription ×1, plainte ×5, rebond ×1, rapportés aux délivrés).
@@ -39,7 +40,7 @@ from infra import pg, stockage, sweego  # noqa: E402
 
 VARIANTES = ("A", "B")
 CRITERES = ("ouverture", "clic")
-PHASES_RETENUE = ("test", "observation")       # pendant ces phases, seul l'échantillon part
+PHASES_EN_COURS = ("test", "observation")      # pendant ces phases, A et B partent à parts égales
 POIDS = {"desinscrits": 1.0, "plaintes": 5.0, "rebonds": 1.0}
 
 SCHEMA = """
@@ -65,6 +66,7 @@ CREATE TABLE IF NOT EXISTS ab_tests (
     maj_le              TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE recipients ADD COLUMN IF NOT EXISTS variante TEXT;
+ALTER TABLE recipients ADD COLUMN IF NOT EXISTS ab_suite BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS recipients_variante_idx ON recipients (campaign_id, variante) WHERE variante IS NOT NULL
 """
 
@@ -98,9 +100,23 @@ def phase(campaign_id: str) -> str | None:
     return t["statut"] if t else None
 
 
-def retenir(campaign_id: str) -> bool:
-    """Vrai tant que seul l'échantillon du test doit partir."""
-    return phase(campaign_id) in PHASES_RETENUE
+def en_cours(campaign_id: str) -> bool:
+    """Vrai tant que le test tourne. Le routage ne retient plus la file (21/10/2026) : Zylio est
+    resté 5 jours sans vague, 3 133 contacts cachés derrière un échantillon de 300, la chauffe de
+    l'adresse perdue. Le reste de la file part désormais en A/B, à parts égales."""
+    return phase(campaign_id) in PHASES_EN_COURS
+
+
+def repartir(n: int, compte: dict) -> list[str]:
+    """Fonction pure : versions à donner à n nouveaux destinataires, pour ramener l'écart cumulé
+    A/B (`compte` = destinataires déjà dans chaque version) au plus près de 0."""
+    c = {v: int(compte.get(v, 0)) for v in VARIANTES}
+    out = []
+    for _ in range(n):
+        v = min(VARIANTES, key=lambda x: (c[x], x))
+        out.append(v)
+        c[v] += 1
+    return out
 
 
 # ── Configuration ────────────────────────────────────────────────────────────
@@ -365,7 +381,7 @@ def scorer(m: dict, critere: str) -> dict:
 def decider(campaign_id: str, acteur: str = "ab-test") -> dict:
     """Bascule la campagne sur la version gagnante ; le routage reprend le reste de la file."""
     t = lire(campaign_id)
-    if not t or t["statut"] not in PHASES_RETENUE:
+    if not t or t["statut"] not in PHASES_EN_COURS:
         raise ErreurAB("aucun test en cours")
     s = scorer(mesures(campaign_id), t["critere"])
     g = version(t, s["gagnant"])
@@ -375,6 +391,9 @@ def decider(campaign_id: str, acteur: str = "ab-test") -> dict:
                         WHERE id = %(c)s""",
                     {"s": g["subject"], "p": g["preheader"], "k": g["html_key"], "h": g["html_hash"], "t": g["text"],
                      "c": campaign_id})
+        # Destinataires de la suite déjà répartis mais pas encore partis : ils reçoivent la gagnante.
+        cur.execute("""UPDATE recipients SET variante = %(g)s, updated_at = now() WHERE campaign_id = %(c)s
+                         AND ab_suite AND send_status = 'queued' AND variante <> %(g)s""", {"g": s["gagnant"], "c": campaign_id})
         cur.execute("""UPDATE ab_tests SET statut = 'decide', decide_le = now(), gagnant = %(g)s, scores = %(sc)s::jsonb,
                               maj_le = now() WHERE campaign_id = %(c)s""",
                     {"g": s["gagnant"], "sc": json.dumps(s), "c": campaign_id})
@@ -399,9 +418,10 @@ def tour() -> list[dict]:
         try:
             if t["statut"] == "test":
                 reste = pg.valeur("""SELECT count(*) FROM recipients WHERE campaign_id = %(c)s AND variante IS NOT NULL
-                                       AND send_status = 'queued'""", {"c": cid}) or 0
+                                       AND NOT ab_suite AND send_status = 'queued'""", {"c": cid}) or 0
                 if reste == 0:
-                    fin = pg.valeur("SELECT max(submitted_at) FROM recipients WHERE campaign_id = %(c)s AND variante IS NOT NULL",
+                    fin = pg.valeur("""SELECT max(submitted_at) FROM recipients WHERE campaign_id = %(c)s
+                                         AND variante IS NOT NULL AND NOT ab_suite""",
                                     {"c": cid}) or datetime.now(timezone.utc)
                     prevue = fin + timedelta(days=float(t["duree_jours"]))
                     pg.ecrire("""UPDATE ab_tests SET statut = 'observation', envois_finis_le = %(f)s, decision_prevue_le = %(p)s,

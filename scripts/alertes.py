@@ -61,7 +61,6 @@ AGE_MAX_H = {
     "collecte": 3,            # toutes les 15 min
     "statistiques": 3,        # toutes les heures
     "plancher de collecte": 2,   # toutes les 30 min
-    "dirigeants nommés": 26,     # une passe par nuit
     "scénarios Mozart": 3,       # toutes les heures
 }
 

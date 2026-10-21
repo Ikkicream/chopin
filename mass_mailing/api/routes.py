@@ -1629,6 +1629,11 @@ def webmails_campagne(campaign_id: str, request: Request):
                count(*) FILTER (WHERE r.delivered_at IS NOT NULL) AS delivered,
                count(*) FILTER (WHERE (r.opened_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM clicks k WHERE k.recipient_id = r.id
                                                                      AND k.verdict = 'robot'))) AS unique_opens,
+               -- Ouvertures humaines probables (20/10/2026) : au moins 1 min après la livraison. Sur Zylio,
+               -- 89 ouvertures sur 138 tombaient en moins de 60 s : antivirus d'entreprise, pas des lecteurs.
+               count(*) FILTER (WHERE r.opened_at IS NOT NULL AND r.delivered_at IS NOT NULL
+                                  AND r.opened_at >= r.delivered_at + interval '60 seconds'
+                                  AND NOT EXISTS (SELECT 1 FROM clicks k WHERE k.recipient_id = r.id AND k.verdict = 'robot')) AS opens_humaines,
                count(*) FILTER (WHERE (EXISTS (SELECT 1 FROM suppressions s WHERE s.reason = 'complaint'
                                          AND s.metadata->>'swg_uid' = r.sweego_message_id)
                             OR EXISTS (SELECT 1 FROM webhook_events w WHERE w.event_type ILIKE '%%complaint%%'

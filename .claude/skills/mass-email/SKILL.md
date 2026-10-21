@@ -5,6 +5,8 @@ description: Mass Email (mail.cheffer.email) — emailing en masse séparé de C
 
 # Mass Email — l'emailing en masse (mail.cheffer.email)
 
+**Carnet de chauffe et d’hygiène (vivant, à lire à chaque session) : `.claude/skills/chauffe-hygiene/SKILL.md`.**
+
 Outil interne de Camille, **séparé de Cheffer** depuis le 26/09/2026 : service à part, PostgreSQL seul,
 **jamais DuckDB**. Lire aussi `.claude/skills/sweego/SKILL.md` avant toute affirmation sur l'API Sweego,
 `.claude/skills/delivrabilite/SKILL.md` avant tout envoi en masse et `.claude/skills/anti-bot-clics/SKILL.md`

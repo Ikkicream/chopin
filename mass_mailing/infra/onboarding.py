@@ -65,8 +65,9 @@ def connecter(domaine: str, zone: str | None = None, region: str = "eu-west-1") 
     else:
         brut = mod.creer_domaine(domaine, region=region, return_path="send")
     # Suivi des ouvertures : AVANT de lire le plan DNS, pour que l'enregistrement « Tracking »
-    # (CNAME links.<domaine>) en fasse partie. Nos clics restent suivis par Mass Email.
-    suivi = mod.regler_suivi(brut["id"], ouvertures=True, clics=False)
+    # (CNAME links.<domaine>) en fasse partie. Clics suivis par Resend (20/10/2026 : sans eux, 0 clic
+    # capté sur Zylio) ; ils passent ensuite par notre filtre anti-robots (jobs/resend_webhook.py).
+    suivi = mod.regler_suivi(brut["id"], ouvertures=True, clics=True)
     brut = mod.lire_domaine(brut["id"])
     if brut.get("region") not in REGIONS_UE:
         raise ValueError(f"domaine déjà créé chez le fournisseur en région {brut.get('region')} : "

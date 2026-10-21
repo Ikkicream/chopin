@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -30,6 +31,20 @@ RESEND_URL = "https://api.resend.com"
 ENV_FILE = Path(__file__).resolve().parent.parent.parent / ".env"
 _EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _TAG = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
+# Débit (20/10/2026) : Resend plafonne à 10 requêtes/s pour TOUT le compte (lectures comprises).
+# Les 4 fils d'envoi en rafale le dépassaient : chaque 429 était pris pour un quota et le reste du
+# lot partait le lendemain (A/B test Zylio bloqué 4 jours). On garde de la marge : 5 envois/s.
+ENVOIS_PAR_SECONDE = 5
+ESSAIS_429 = 5
+_cadence = {"verrou": threading.Lock(), "prochain": 0.0}
+
+
+def _attendre_tour() -> None:
+    with _cadence["verrou"]:
+        attente = _cadence["prochain"] - time.monotonic()
+        _cadence["prochain"] = max(_cadence["prochain"], time.monotonic()) + 1.0 / ENVOIS_PAR_SECONDE
+    if attente > 0:
+        time.sleep(attente)
 _CACHE_DOMAINES: dict = {"t": 0.0, "v": []}
 
 
@@ -100,7 +115,7 @@ def verifier_domaine(fournisseur_id: str) -> dict:
 SOUS_DOMAINE_SUIVI = "links"
 
 
-def regler_suivi(fournisseur_id: str, ouvertures: bool = True, clics: bool = False) -> dict:
+def regler_suivi(fournisseur_id: str, ouvertures: bool = True, clics: bool = True) -> dict:
     """Active le suivi des ouvertures. Depuis 2026, Resend ne l'APPLIQUE que si un sous-domaine de
     suivi (`tracking_subdomain`) est configuré ET vérifié : sans lui, le PATCH répond 200 et ne
     change rien (vécu sur Zylio le 14/10 : 0 ouverture sur les 20 premiers envois). On pose donc
@@ -214,12 +229,23 @@ def envoyer_un(*, destinataire: str, subject: str, html_str: str, texte: str,
     if not envoi["headers"]:
         envoi.pop("headers")
     cle = expediteur.get("idempotence") or f"{campagne}:{destinataire.lower()}"
-    try:
-        r = requests.post(RESEND_URL + "/emails", headers=_headers(cle), json=envoi, timeout=30)
-    except requests.RequestException as e:
-        # Resend a PEUT-ÊTRE accepté. La clé d'idempotence rend un rejeu sûr pendant 24 h,
-        # mais on garde la prudence du pipeline : pas de rejeu automatique.
-        return {"ok": False, "incertain": True, "definitif": True, "erreur": f"réseau : {str(e)[:200]}"}
+    for essai in range(ESSAIS_429):
+        _attendre_tour()
+        try:
+            r = requests.post(RESEND_URL + "/emails", headers=_headers(cle), json=envoi, timeout=30)
+        except requests.RequestException as e:
+            # Resend a PEUT-ÊTRE accepté. La clé d'idempotence rend un rejeu sûr pendant 24 h,
+            # mais on garde la prudence du pipeline : pas de rejeu automatique.
+            return {"ok": False, "incertain": True, "definitif": True, "erreur": f"réseau : {str(e)[:200]}"}
+        # 429 de DÉBIT (rate_limit_exceeded) : refus net, rien n'est parti → on attend et on rejoue
+        # (même clé d'idempotence). Un 429 de QUOTA (daily/monthly_quota_exceeded) n'est pas rejoué.
+        if r.status_code != 429 or "rate_limit" not in (r.text or ""):
+            break
+        try:
+            pause = float(r.headers.get("retry-after") or 1)
+        except ValueError:
+            pause = 1.0
+        time.sleep(min(10.0, max(0.5, pause)) * (essai + 1))
     if r.status_code in (200, 201):
         d = r.json() if r.content else {}
         return {"ok": True, "transaction_id": d.get("id"), "swg_uid": d.get("id"), "provider": "resend"}
@@ -227,6 +253,7 @@ def envoyer_un(*, destinataire: str, subject: str, html_str: str, texte: str,
     return {"ok": False, "statut": r.status_code,
             "definitif": 400 <= r.status_code < 500 and r.status_code not in (409, 429),
             "quota": "quota_exceeded" in corps_err,
+            "debit": r.status_code == 429 and "rate_limit" in corps_err,
             "erreur": f"resend {r.status_code} : {corps_err}"}
 
 

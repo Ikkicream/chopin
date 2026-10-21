@@ -33,7 +33,7 @@ from fastapi.responses import JSONResponse
 ICI = Path(__file__).resolve().parent
 sys.path.insert(0, str(ICI))          # les modules de Mass Email s'importent en `infra.*`, `jobs.*`
 
-from infra import auth, clients, pg, stockage  # noqa: E402
+from infra import auth, cles_api, clients, pg, stockage  # noqa: E402
 from api import ab, routes, saas  # noqa: E402
 from jobs.clics import enregistrer_webhook  # noqa: E402
 
@@ -252,3 +252,4 @@ app.include_router(routes.router)
 app.include_router(routes.public_router)
 
 auth.appliquer_schema()
+cles_api.appliquer_schema()

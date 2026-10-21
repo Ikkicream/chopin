@@ -71,6 +71,36 @@ def _tags(data: dict) -> dict:
     return t
 
 
+def _ranger_clic(data: dict, msg_id: str, svix_id: str) -> str:
+    """Un `email.clicked` Resend → une ligne `clicks`, puis reclassement de la campagne.
+    Charge utile : data.click = {ipAddress, link, timestamp, userAgent} (camelCase chez Resend)."""
+    from datetime import datetime, timezone
+    from jobs import clics
+    r = pg.ligne("""SELECT id, campaign_id, submitted_at FROM recipients
+                     WHERE provider_message_id = %(m)s OR sweego_message_id = %(m)s LIMIT 1""", {"m": msg_id})
+    if not r:
+        return "clic sans destinataire connu"
+    k = data.get("click") or {}
+    url = k.get("link") or k.get("url")
+    brut = k.get("timestamp") or data.get("created_at")
+    try:
+        quand = datetime.fromisoformat(str(brut).replace("Z", "+00:00")) if brut else datetime.now(timezone.utc)
+    except ValueError:
+        quand = datetime.now(timezone.utc)
+    if quand.tzinfo is None:
+        quand = quand.replace(tzinfo=timezone.utc)
+    delai = int((quand - r["submitted_at"]).total_seconds()) if r["submitted_at"] else None
+    pg.ecrire("""INSERT INTO clicks (event_id, campaign_id, recipient_id, swg_uid, url, type_lien,
+                                     ip, user_agent, proxy_sweego, clicked_at, secondes_depuis_envoi)
+                 VALUES (%(ev)s, %(c)s, %(r)s, %(u)s, %(url)s, %(t)s, %(ip)s, %(ua)s, NULL, %(q)s, %(d)s)
+                 ON CONFLICT (event_id) DO NOTHING""",
+              {"ev": f"resend:{svix_id}", "c": r["campaign_id"], "r": r["id"], "u": msg_id, "url": url,
+               "t": clics._type_lien(url), "ip": k.get("ipAddress") or k.get("ip_address"),
+               "ua": k.get("userAgent") or k.get("user_agent"), "q": quand, "d": delai})
+    v = clics.classer(str(r["campaign_id"]))
+    return f"clic {clics._type_lien(url)} rangé ({', '.join(f'{n} {x}' for x, n in v.items() if n)})"
+
+
 def traiter(evenement: dict, svix_id: str) -> dict:
     """Range UN événement déjà authentifié. Rend {ok, client, effet}."""
     typ = evenement.get("type") or ""
@@ -100,7 +130,9 @@ def traiter(evenement: dict, svix_id: str) -> dict:
         elif typ == "email.opened":
             pg.ecrire(f"UPDATE recipients SET opened_at = COALESCE(opened_at, now()), updated_at = now() WHERE {cond}", {"m": msg_id})
         elif typ == "email.clicked":
-            pg.ecrire(f"UPDATE recipients SET clicked_at = COALESCE(clicked_at, now()), updated_at = now() WHERE {cond}", {"m": msg_id})
+            # Jamais `clicked_at` en direct : le clic passe par le filtre anti-robots (jobs/clics.py),
+            # comme ceux de Sweego — c'est `classer` qui pose `clicked_at` (premier clic humain).
+            effet += " → " + _ranger_clic(data, msg_id, svix_id)
         elif typ in ("email.bounced", "email.complained", "email.suppressed", "email.failed"):
             b = data.get("bounce") or {}
             permanent = typ != "email.bounced" or (b.get("type") or "").lower() == "permanent"

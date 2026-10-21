@@ -25,7 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from infra import clients, pg, sante_compte  # noqa: E402
-from jobs import ab_test, analyze_csv, apprentissage, capacite, clics, envoi, file, rebonds, risque_adresses, routage, score_clics, validation  # noqa: E402
+from jobs import ab_test, analyze_csv, apprentissage, bilan_campagnes, capacite, clics, envoi, file, rebonds, risque_adresses, routage, score_clics, validation  # noqa: E402
 from jobs.file import ErreurDefinitive  # noqa: E402
 
 EXECUTEURS = {analyze_csv.JOB_TYPE: analyze_csv.executer, **validation.EXECUTEURS,
@@ -162,6 +162,7 @@ def boucle() -> None:
     dernier_rebonds = 0.0
     jour_risque = None                              # date (Paris) du dernier apprentissage
     jour_contenu = None                             # date (Paris) du dernier tour de l'agent « message »
+    jour_bilans = None                              # date (Paris) du dernier bilan des campagnes (carnet de chauffe)
     derniere_synchro = 0.0
     dernier_menage_clients = 0.0
     derniere_sante_clients = 0.0
@@ -224,6 +225,15 @@ def boucle() -> None:
             except Exception as e:  # noqa: BLE001
                 _log(f"apprentissage message en erreur : {e}")
             jour_contenu = maintenant_paris.date()
+        if maintenant_paris.hour == bilan_campagnes.HEURE_PARIS and jour_bilans != maintenant_paris.date():
+            # Bilan de chaque campagne pour le carnet de chauffe et d'hygiène (jobs/bilan_campagnes.py, 20/10/2026) :
+            # photo du jour en base + journal relu par Claude à chaque session.
+            try:
+                r = bilan_campagnes.tourner()
+                _log(f"bilan campagnes : {r['campagnes']} campagne(s), journal réécrit")
+            except Exception as e:  # noqa: BLE001
+                _log(f"bilan campagnes en erreur : {e}")
+            jour_bilans = maintenant_paris.date()
         if time.time() - derniere_sante_clients > 3600:
             # Bilan de santé de chaque compte client (infra/sante_compte.py) : domaine, DNS,
             # HetrixTools (complété par l'API si besoin), rebonds, plaintes, webhook, warm-up.

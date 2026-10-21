@@ -268,13 +268,11 @@ def _capacites(identite: str) -> dict[str, dict]:
 # ── Une vague ────────────────────────────────────────────────────────────────
 
 def _reserve(campaign_id: str) -> dict[str, list[int]]:
-    # A/B test (15/10/2026) : pendant le test, seul l'échantillon (variante A ou B) est servi.
-    from jobs import ab_test
-    filtre = " AND r.variante IS NOT NULL" if ab_test.retenir(campaign_id) else ""
+    # A/B test : toute la file est servie, échantillon compris (21/10/2026 — il ne retient plus rien).
     par: dict[str, list[int]] = {}
     for x in pg.lignes("""SELECT r.id, split_part(r.email_normalized, '@', 2) AS d FROM recipients r
                            JOIN sending_batches sb ON sb.id = r.sending_batch_id
-                          WHERE r.campaign_id = %(c)s AND r.send_status = 'queued' AND sb.status = 'scheduled'""" + filtre,
+                          WHERE r.campaign_id = %(c)s AND r.send_status = 'queued' AND sb.status = 'scheduled'""",
                        {"c": campaign_id}):
         par.setdefault(capacite.groupe_de(x["d"]), []).append(x["id"])
     return par
@@ -299,6 +297,30 @@ def _alterner(ids: list[int], variantes: dict, premier: str | None = None) -> li
     return out + autres
 
 
+def _relancer_echantillon(campaign_id: str) -> dict:
+    """A/B test en attente (20/10/2026) : la réserve est vide mais des destinataires de l'échantillon
+    peuvent dormir dans un lot reporté (job repoussé au lendemain). Sans eux, le test ne passe jamais
+    en observation et le routage attend sans fin (Zylio : 0 vague du 16 au 20/10). On avance leur
+    job à maintenant, et on dit dans le journal pourquoi aucune vague ne part (une fois par état)."""
+    attente = pg.valeur("""SELECT count(*) FROM recipients WHERE campaign_id = %(c)s AND variante IS NOT NULL
+                             AND send_status = 'queued'""", {"c": campaign_id}) or 0
+    avances = pg.ecrire("""UPDATE jobs SET run_after = now() WHERE campaign_id = %(c)s AND job_type = %(t)s
+                             AND status = 'pending' AND run_after > now() + interval '15 minutes'
+                             AND (payload->>'sending_batch_id')::uuid IN (
+                                 SELECT DISTINCT r.sending_batch_id FROM recipients r WHERE r.campaign_id = %(c)s
+                                    AND r.variante IS NOT NULL AND r.send_status = 'queued')""",
+                        {"c": campaign_id, "t": envoi.JOB_ENVOYER}) if attente else 0
+    resume = (f"Pas de vague : A/B test en cours, {attente} destinataire(s) de l'échantillon encore en file"
+              + (f" (lot reporté relancé)" if avances else "")
+              if attente else "Pas de vague : échantillon A/B parti, le reste attend la décision du test")
+    dernier = pg.valeur("""SELECT summary FROM campaign_events WHERE campaign_id = %(c)s
+                            AND event_type LIKE 'routage.%%' ORDER BY created_at DESC LIMIT 1""", {"c": campaign_id})
+    if avances or not (dernier or "").startswith(resume.split(",")[0]):
+        with pg.connexion() as cur:
+            envoi._audit(cur, campaign_id, "worker", "routage", "routage.attente_ab", resume)
+    return {"echantillon_en_file": attente, "lots_relances": avances}
+
+
 def vague(campaign_id: str) -> dict:
     rc = pg.ligne("SELECT * FROM routage_campagnes WHERE campaign_id = %(c)s", {"c": campaign_id})
     c = pg.ligne("SELECT sending_domains, status FROM campaigns WHERE id = %(c)s", {"c": campaign_id})
@@ -314,11 +336,11 @@ def vague(campaign_id: str) -> dict:
     reserve = _reserve(campaign_id)
     restants = {g: len(v) for g, v in reserve.items()}
     from jobs import ab_test
-    if not any(restants.values()) and ab_test.retenir(campaign_id):
-        # Échantillon du test parti : le reste de la file attend la décision (jobs/ab_test.py).
+    if not any(restants.values()) and ab_test.en_cours(campaign_id):
+        # Réserve vide pendant un test : des destinataires de l'échantillon dorment peut-être dans un lot reporté.
         pg.ecrire("UPDATE routage_campagnes SET prochaine_vague = now() + %(i)s WHERE campaign_id = %(c)s",
                   {"i": INTERVALLE, "c": campaign_id})
-        return {"ab_attente": ab_test.phase(campaign_id)}
+        return {"ab_attente": ab_test.phase(campaign_id), **_relancer_echantillon(campaign_id)}
     if not any(restants.values()):
         pg.ecrire("""UPDATE sending_batches SET status = 'skipped' WHERE campaign_id = %(c)s AND status = 'scheduled'
                       AND NOT EXISTS (SELECT 1 FROM recipients r WHERE r.sending_batch_id = sending_batches.id AND r.send_status = 'queued')""",
@@ -343,9 +365,11 @@ def vague(campaign_id: str) -> dict:
     numero = (pg.valeur("SELECT COALESCE(max(numero), 0) FROM routage_vagues WHERE campaign_id = %(c)s", {"c": campaign_id}) or 0) + 1
     lignes_plan = []
     # A/B test (15/10/2026) : pendant le test, chaque vague sert A et B à parts égales
-    # (alternance A, B, A, B… en commençant par la version qui a le plus de retard).
+    # (alternance A, B, A, B… en commençant par la version qui a le plus de retard). L'échantillon
+    # passe d'abord ; le reste de la file reçoit sa version au départ de la vague (21/10/2026).
     variantes = {}
-    if ab_test.retenir(campaign_id):
+    en_ab = ab_test.en_cours(campaign_id)
+    if en_ab:
         variantes = {x["id"]: x["variante"] for x in pg.lignes(
             "SELECT id, variante FROM recipients WHERE campaign_id = %(c)s AND send_status = 'queued' AND variante IS NOT NULL",
             {"c": campaign_id})}
@@ -363,6 +387,17 @@ def vague(campaign_id: str) -> dict:
                 reste_ab[variantes[i]] -= 1
         choisis += pris
         lignes_plan.append({**p, "restant_avant": len(ids), "pris": len(pris)})
+    sans_version = [i for i in choisis if i not in variantes] if en_ab else []
+    if sans_version:
+        compte = {x["variante"]: x["n"] for x in pg.lignes(
+            """SELECT variante, count(*) AS n FROM recipients WHERE campaign_id = %(c)s AND variante IS NOT NULL
+                GROUP BY variante""", {"c": campaign_id})}
+        versions = ab_test.repartir(len(sans_version), compte)
+        for v in ab_test.VARIANTES:
+            ids_v = [i for i, x in zip(sans_version, versions) if x == v]
+            if ids_v:
+                pg.ecrire("""UPDATE recipients SET variante = %(v)s, ab_suite = true, updated_at = now()
+                              WHERE id = ANY(%(i)s) AND variante IS NULL""", {"v": v, "i": ids_v})
     sb_id = None
     if choisis:
         seq = (pg.valeur("SELECT COALESCE(max(sequence_number), 0) FROM sending_batches WHERE campaign_id = %(c)s",
@@ -415,8 +450,16 @@ def etat(campaign_id: str) -> dict:
     reserve = {g: len(v) for g, v in _reserve(campaign_id).items()}
     vagues = pg.lignes("""SELECT numero, min(at) AS at, sum(volume) AS volume,
                                  json_agg(json_build_object('groupe', groupe, 'priorite', priorite, 'volume', volume, 'raison', raison) ORDER BY priorite, groupe) AS detail
-                            FROM routage_vagues WHERE campaign_id = %(c)s GROUP BY numero ORDER BY numero DESC LIMIT 30""",
+                            FROM routage_vagues WHERE campaign_id = %(c)s GROUP BY numero ORDER BY numero DESC LIMIT 2000""",
                        {"c": campaign_id})
+    # Journal (21/10/2026) : sans ces lignes, du 16 au 21/10 la page n'a montré que la vague du 16/10
+    # alors que l'échantillon A/B partait et que le routage notait pourquoi il n'envoyait rien.
+    evenements = pg.lignes("""SELECT created_at AS at, event_type AS type, summary FROM campaign_events
+                               WHERE campaign_id = %(c)s AND event_type <> 'routage.vague'
+                                 AND (event_type LIKE 'routage.%%' OR event_type LIKE 'ab.%%'
+                                      OR event_type IN ('sending.batch_dispatched', 'sending.warmup_cap',
+                                                        'sending.paused', 'sending.authorized', 'sending.stopped'))
+                               ORDER BY created_at DESC LIMIT 2000""", {"c": campaign_id})
     return {"existe": True, "actif": rc["actif"], "prochaine_vague": rc["prochaine_vague"], "suspendu_motif": rc["suspendu_motif"],
             "termine_le": rc["termine_le"], "groupes_exclus": rc.get("groupes_exclus") or {}, "part_basse": float(rc["part_basse"]), "reserve": reserve,
-            "reserve_total": sum(reserve.values()), "vagues": vagues}
+            "reserve_total": sum(reserve.values()), "vagues": vagues, "evenements": evenements}

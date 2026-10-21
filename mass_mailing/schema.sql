@@ -654,6 +654,8 @@ CREATE TABLE IF NOT EXISTS ab_tests (
     maj_le              TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE recipients ADD COLUMN IF NOT EXISTS variante TEXT;
+-- Suite du test (21/10/2026) : destinataire hors échantillon réparti A/B par le routage pendant le test.
+ALTER TABLE recipients ADD COLUMN IF NOT EXISTS ab_suite BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS recipients_variante_idx ON recipients (campaign_id, variante) WHERE variante IS NOT NULL;
 
 -- Stop d'une campagne (16/10/2026) : close (status 'cancelled'), relançable en 2 clics.

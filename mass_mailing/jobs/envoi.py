@@ -451,23 +451,10 @@ def envoyer_lot(job: dict, *, envoyeur=None) -> dict:
     dest = pg.lignes("""SELECT id, email_normalized, email_hash, variante FROM recipients
                          WHERE sending_batch_id = %(s)s AND send_status = 'queued' ORDER BY id""",
                      {"s": sb_id})
-    # A/B test (15/10/2026) : chaque destinataire de l'échantillon reçoit SA version ; pendant le
-    # test, un destinataire hors échantillon ne part pas — il retourne en réserve.
+    # A/B test (15/10/2026) : chaque destinataire reçoit SA version (échantillon, puis suite répartie
+    # par le routage). Depuis le 21/10/2026, plus personne n'est renvoyé en réserve pendant le test.
     from jobs import ab_test
-    if ab_test.retenir(cid):
-        hors = [d["id"] for d in dest if not d.get("variante")]
-        if hors:
-            reserve = pg.valeur("""SELECT id FROM sending_batches WHERE campaign_id = %(c)s AND status = 'scheduled'
-                                    ORDER BY sequence_number LIMIT 1""", {"c": cid})
-            if not reserve:
-                seq = (pg.valeur("SELECT COALESCE(max(sequence_number), 0) FROM sending_batches WHERE campaign_id = %(c)s",
-                                 {"c": cid}) or 0) + 1
-                reserve = pg.valeur("""INSERT INTO sending_batches (campaign_id, sequence_number, recipients_count, status)
-                                       VALUES (%(c)s, %(s)s, %(n)s, 'scheduled') RETURNING id""",
-                                    {"c": cid, "s": seq, "n": len(hors)})
-            pg.ecrire("UPDATE recipients SET sending_batch_id = %(b)s WHERE id = ANY(%(i)s) AND send_status = 'queued'",
-                      {"b": reserve, "i": hors})
-        dest = [d for d in dest if d.get("variante")]
+    if ab_test.en_cours(cid):
         # Le plafond de warm-up garde les N premiers : on ordonne le lot pour que, place après place,
         # la version en retard sur toute la campagne passe d'abord (sinon l'ordre par id avantageait A, 15/10).
         partis = {x["variante"]: x["n"] for x in pg.lignes(
@@ -508,7 +495,7 @@ def envoyer_lot(job: dict, *, envoyeur=None) -> dict:
     verrou, prochain = threading.Lock(), [time.monotonic()]
     # Quota du fournisseur atteint (ex. Resend gratuit : 100/jour) : on arrête le lot proprement,
     # les destinataires restants gardent leur place pour la prochaine ouverture (pas d'« échec »).
-    quota_atteint = threading.Event()
+    quota_atteint, debit_seul = threading.Event(), threading.Event()
     # Pause / stop pendant le lot (16/10/2026) : le statut est relu toutes les 10 s ; dès qu'il
     # n'est plus « sending », plus rien ne part et les restants gardent leur place (queued).
     interrompu, dernier_controle = threading.Event(), [time.monotonic()]
@@ -555,6 +542,8 @@ def envoyer_lot(job: dict, *, envoyeur=None) -> dict:
                      url_desinscription=desinscription.url(d["id"]))
         if not r.get("ok") and (r.get("quota") or r.get("statut") == 429):
             quota_atteint.set()
+            if r.get("debit") and not r.get("quota"):
+                debit_seul.set()       # refus de débit (après rejeux) : on reprend dans quelques minutes
             return {"ok": False, "reporte": True, "erreur": r.get("erreur")}
         # Écrit tout de suite : si le worker meurt en route, on sait qui est parti.
         if r.get("ok"):
@@ -608,19 +597,23 @@ def envoyer_lot(job: dict, *, envoyeur=None) -> dict:
         if reste_demain:
             _audit(cur, cid, "worker", None, "sending.warmup_cap",
                    f"Lot {sb['sequence_number']} : {reste_demain} destinataire(s) en attente"
-                   + (" (quota du fournisseur atteint)" if reportes else
+                   + (" (débit du fournisseur saturé, reprise dans 10 min)" if reportes and debit_seul.is_set() else
+                      " (quota du fournisseur atteint)" if reportes else
                       " (étalement sur la journée)" if part < 1 else " (plafond de warm-up du jour atteint)"))
         _terminer_si_fini(cur, cid)
     if reste_demain:
         # Étalement : l'heure suivante si la plage n'est pas finie (et pas de quota fournisseur) ;
         # sinon : la prochaine ouverture (jour autorisé suivant).
         dans_une_heure = (maintenant + timedelta(hours=1)).replace(minute=2, second=0, microsecond=0)
-        if part < 1 and not reportes and dans_fenetre(fen, dans_une_heure):
+        dans_dix = (maintenant + timedelta(minutes=10)).replace(second=0, microsecond=0)
+        if reportes and debit_seul.is_set() and dans_fenetre(fen, dans_dix):
+            reprise = dans_dix
+        elif part < 1 and not reportes and dans_fenetre(fen, dans_une_heure):
             reprise = dans_une_heure
         else:
             reprise = prochaine_ouverture(fen, maintenant.replace(hour=23, minute=59))
         file.empiler(JOB_ENVOYER, campaign_id=cid, payload={"sending_batch_id": str(sb_id)},
-                     idempotency_key=f"dispatch:{sb_id}:{reprise.isoformat(timespec='hours')}",
+                     idempotency_key=f"dispatch:{sb_id}:{reprise.isoformat(timespec='minutes')}",
                      priority=50 + sb["sequence_number"], run_after=reprise)
     return {"lot": sb["sequence_number"], "acceptes": acceptes, "rejetes": rejetes, "reste_demain": reste_demain}
 

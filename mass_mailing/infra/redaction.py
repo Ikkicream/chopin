@@ -44,16 +44,11 @@ Réponds en français, UNIQUEMENT par un objet JSON de cette forme exacte :
 
 
 def _cle() -> str:
-    cle = os.environ.get("DEEPSEEK_API_KEY", "")
-    env = BASE_DIR / ".env"
-    if not cle and env.exists():
-        for ligne in env.read_text().splitlines():
-            ligne = ligne.strip()
-            if ligne.startswith("DEEPSEEK_API_KEY="):
-                cle = ligne.split("=", 1)[1].strip().strip("'\"")
-                break
+    # Clé saisie par le superadmin en priorité, sinon DEEPSEEK_API_KEY (20/10/2026).
+    from . import cles_api
+    cle = cles_api.lire("deepseek")
     if not cle:
-        raise RuntimeError("DEEPSEEK_API_KEY introuvable (environnement ou .env)")
+        raise RuntimeError("clé DeepSeek introuvable (espace superadmin, environnement ou .env)")
     return cle
 
 

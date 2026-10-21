@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from jobs.ab_test import scorer  # noqa: E402
+from jobs.ab_test import repartir, scorer  # noqa: E402
 
 
 def m(livres, ouverts=0, cliques=0, desinscrits=0, plaintes=0, rebonds=0):
@@ -64,6 +64,21 @@ class ScoringAB(unittest.TestCase):
     def test_rien_parti(self):
         s = scorer({"A": m(0), "B": m(0)}, "clic")
         self.assertEqual(s["gagnant"], "A")
+
+
+
+class SuiteAB(unittest.TestCase):
+    """21/10/2026 : pendant le test, le reste de la file part aussi, moitié A, moitié B."""
+
+    def test_rattrape_la_version_en_retard(self):
+        # Zylio : A 149, B 158 déjà dans le test → les 9 premiers vont à A, puis alternance.
+        v = repartir(13, {"A": 149, "B": 158})
+        self.assertEqual(v[:9], ["A"] * 9)
+        self.assertEqual(sorted(v[9:]), ["A", "A", "B", "B"])
+
+    def test_parts_egales(self):
+        v = repartir(3133, {"A": 0, "B": 0})
+        self.assertEqual(abs(v.count("A") - v.count("B")), 1)
 
 
 if __name__ == "__main__":

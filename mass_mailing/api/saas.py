@@ -13,7 +13,7 @@ from datetime import date
 
 from fastapi import APIRouter, HTTPException, Request
 
-from infra import auth, clients, desinscription, fournisseurs, onboarding, pg
+from infra import auth, cles_api, clients, desinscription, fournisseurs, onboarding, pg
 
 router = APIRouter()
 
@@ -350,6 +350,60 @@ async def transferer(slug: str, uid: int, request: Request):
     jeton = auth.transferer_compte(uid, ident, b.get("email"), b.get("prenom"))
     return {"ok": True, "lien": f"{desinscription.BASE_PUBLIQUE}/mass-email/connexion?activation={jeton}",
             "valable_heures": auth.DUREE_ACTIVATION_H}
+
+
+@router.delete("/api/mm-admin/clients/{slug}/utilisateurs/{uid}")
+def retirer_acces(slug: str, uid: int, request: Request):
+    """Retire l'accès d'un utilisateur du client (plusieurs accès par client, 20/10/2026) :
+    le compte est supprimé, ses sessions avec lui (ON DELETE CASCADE) — déconnecté sur-le-champ.
+    Les données du client ne bougent pas : elles appartiennent à l'espace, pas à la personne."""
+    _superadmin(request)
+    c = clients.par_slug(slug)
+    if not c:
+        raise HTTPException(status_code=404, detail="client inconnu")
+    with pg.espace(pg.SCHEMA):
+        n = pg.ecrire("DELETE FROM utilisateurs WHERE id = %(u)s AND client_id = %(c)s AND role = 'client'",
+                      {"u": uid, "c": c["id"]})
+    if not n:
+        raise HTTPException(status_code=404, detail="utilisateur inconnu pour ce client")
+    return {"ok": True}
+
+
+# ── Superadmin : clés d'API (20/10/2026) ──────────────────────────────────────
+# La clé n'est jamais renvoyée : l'écran ne voit que « configurée », sa fin et sa source.
+@router.get("/api/mm-admin/cles")
+def cles_etat(request: Request):
+    _superadmin(request)
+    return {"cles": [cles_api.etat(n) for n in cles_api.FOURNISSEURS]}
+
+
+@router.put("/api/mm-admin/cles/{nom}")
+async def cle_enregistrer(nom: str, request: Request):
+    s = _superadmin(request)
+    b = await request.json()
+    try:
+        t = await asyncio.to_thread(cles_api.enregistrer, nom, b.get("valeur") or "", s.get("identifiant"))
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    return {"ok": True, "solde": t["solde"], "cle": cles_api.etat(nom)}
+
+
+@router.post("/api/mm-admin/cles/{nom}/tester")
+async def cle_tester(nom: str, request: Request):
+    _superadmin(request)
+    if nom not in cles_api.FOURNISSEURS:
+        raise HTTPException(status_code=404, detail="fournisseur inconnu")
+    cle = cles_api.lire(nom)
+    if not cle:
+        raise HTTPException(status_code=409, detail="aucune clé configurée")
+    return await asyncio.to_thread(cles_api.tester, nom, cle)
+
+
+@router.delete("/api/mm-admin/cles/{nom}")
+def cle_retirer(nom: str, request: Request):
+    _superadmin(request)
+    cles_api.retirer(nom)
+    return {"ok": True, "cle": cles_api.etat(nom)}
 
 
 @router.patch("/api/mm-admin/clients/{slug}")

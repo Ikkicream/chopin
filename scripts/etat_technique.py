@@ -213,7 +213,7 @@ _TACHES = {
     "collecte": "logs/autoscrape_daily.log",
     "statistiques": "logs/stats.log",
     "plancher de collecte": "logs/plancher_collecte.log",
-    "dirigeants nommés": "logs/dirigeants.log",
+    # « dirigeants nommés » retiré le 13/10/2026 avec Basile (cron commenté) : plus surveillé.
     "scénarios Mozart": "logs/mozart.log",
 }
 
