@@ -124,7 +124,8 @@ def qui_ouvre(campaign_id: str) -> dict:
     (Resend). Sinon {} : le journal garde la règle des 60 s."""
     evs = pg.lignes("""
         SELECT r.id, split_part(r.email_normalized, '@', 2) AS d,
-               w.raw_payload::jsonb #>> '{data,open,ipAddress}' AS ip, w.raw_payload::jsonb #>> '{data,open,userAgent}' AS ua
+               w.raw_payload::jsonb #>> '{data,open,ipAddress}' AS ip, w.raw_payload::jsonb #>> '{data,open,userAgent}' AS ua,
+               EXTRACT(EPOCH FROM (w.received_at - r.delivered_at)) AS secondes
           FROM recipients r
           JOIN webhook_events w ON w.provider = 'resend' AND w.event_type ILIKE '%%open%%'
                                AND w.raw_payload::jsonb #>> '{data,email_id}' = r.provider_message_id
@@ -134,7 +135,7 @@ def qui_ouvre(campaign_id: str) -> dict:
     par: dict = {}
     sources: dict[str, int] = {}
     for e in evs:
-        v, src = ouvertures.classer(ouvertures.organisation(e["ip"] or ""), e["ua"] or "")
+        v, src = ouvertures.classer(ouvertures.organisation(e["ip"] or ""), e["ua"] or "", e["secondes"])
         par.setdefault(e["id"], {"d": e["d"], "v": []})["v"].append(v)
         sources[f"{v} · {src}"] = sources.get(f"{v} · {src}", 0) + 1
     tot = {ouvertures.HUMAIN: 0, ouvertures.APPLE: 0, ouvertures.MACHINE: 0}

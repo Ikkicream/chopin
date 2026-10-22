@@ -46,7 +46,8 @@ def verdicts_ouverture(identite: str, depuis=None) -> dict[int, str]:
     Les autres (Sweego : ni IP ni logiciel) n'y sont pas : l'appelant garde l'ouverture brute."""
     from infra import ouvertures
     evs = pg.lignes("""
-        SELECT r.id, w.raw_payload::jsonb #>> '{data,open,ipAddress}' AS ip, w.raw_payload::jsonb #>> '{data,open,userAgent}' AS ua
+        SELECT r.id, w.raw_payload::jsonb #>> '{data,open,ipAddress}' AS ip, w.raw_payload::jsonb #>> '{data,open,userAgent}' AS ua,
+               EXTRACT(EPOCH FROM (w.received_at - r.delivered_at)) AS secondes
           FROM recipients r JOIN campaigns c ON c.id = r.campaign_id
           JOIN webhook_events w ON w.provider = 'resend' AND w.event_type = 'email.opened'
                                AND w.raw_payload::jsonb #>> '{data,email_id}' = r.provider_message_id
@@ -54,7 +55,7 @@ def verdicts_ouverture(identite: str, depuis=None) -> dict[int, str]:
            AND (%(d)s::timestamptz IS NULL OR r.submitted_at >= %(d)s)""", {"i": identite, "d": depuis})
     par: dict[int, list[str]] = {}
     for e in evs:
-        par.setdefault(e["id"], []).append(ouvertures.classer(ouvertures.organisation(e["ip"] or ""), e["ua"] or "")[0])
+        par.setdefault(e["id"], []).append(ouvertures.classer(ouvertures.organisation(e["ip"] or ""), e["ua"] or "", e["secondes"])[0])
     return {i: ouvertures.verdict_destinataire(v) for i, v in par.items()}
 
 
@@ -66,7 +67,8 @@ def ouvertures_campagne(campaign_id: str) -> dict | None:
     campagne ne portent ni IP ni logiciel (Sweego) : l'appelant garde alors son ancienne règle."""
     from infra import ouvertures
     evs = pg.lignes("""
-        SELECT r.id, w.raw_payload::jsonb #>> '{data,open,ipAddress}' AS ip, w.raw_payload::jsonb #>> '{data,open,userAgent}' AS ua
+        SELECT r.id, w.raw_payload::jsonb #>> '{data,open,ipAddress}' AS ip, w.raw_payload::jsonb #>> '{data,open,userAgent}' AS ua,
+               EXTRACT(EPOCH FROM (w.received_at - r.delivered_at)) AS secondes
           FROM recipients r
           JOIN webhook_events w ON w.provider = 'resend' AND w.event_type = 'email.opened'
                                AND w.raw_payload::jsonb #>> '{data,email_id}' = r.provider_message_id
@@ -75,7 +77,7 @@ def ouvertures_campagne(campaign_id: str) -> dict | None:
         return None
     par: dict[int, list[str]] = {}
     for e in evs:
-        par.setdefault(e["id"], []).append(ouvertures.classer(ouvertures.organisation(e["ip"] or ""), e["ua"] or "")[0])
+        par.setdefault(e["id"], []).append(ouvertures.classer(ouvertures.organisation(e["ip"] or ""), e["ua"] or "", e["secondes"])[0])
     cliqueurs = {x["recipient_id"] for x in pg.lignes(
         """SELECT DISTINCT recipient_id FROM clicks WHERE campaign_id = %(c)s AND verdict = 'humain'
               AND type_lien = 'contenu' AND recipient_id IS NOT NULL""", {"c": campaign_id})}

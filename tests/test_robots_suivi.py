@@ -32,6 +32,8 @@ CAS = [
     ("Chrome sans tête", "click", "5.6.7.8", "Mozilla/5.0 HeadlessChrome/120", 3600, "", ROBOT),
     ("passerelle Proofpoint qui clique tard", "click", "148.163.1.1", WIN, 5400, "PROOFPOINT-ASN", ROBOT),
     ("relais privé iCloud : Safari iPhone via Cloudflare, 10 min", "click", "172.225.1.1", IPHONE, 600, "CLOUDFLARENET Cloudflare", INCERTAIN),
+    ("clic depuis un réseau nommé « cloud », 8 min (cas réel 22/10)", "click", "1.2.3.4", WIN, 480, "cloud", ROBOT),
+    ("clic depuis CIE-US-NAT, 5 min (cas réel 22/10)", "click", "1.2.3.5", WIN, 300, "CIE-US-NAT", ROBOT),
     ("fausse signature Gmail depuis un serveur Hetzner", "open", "2a01:4f9::1", PROXY, 600, "DE-HETZNER Hetzner Online GmbH", ROBOT),
     ("ouverture tardive depuis une IP Microsoft : on ne tranche pas", "open", "52.1.1.1", WIN, 7200, "MSFT Microsoft Corporation", INCERTAIN),
 ]

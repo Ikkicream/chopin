@@ -27,6 +27,16 @@ class Placement(unittest.TestCase):
         self.assertEqual(verdict_placement("icloud", 80, 0, 9, 0.05)[0], BOITE)
 
 
+class DelaiOuverture(unittest.TestCase):
+    """22/10/2026 : une « box » 17 s après la livraison = passerelle d'entreprise, pas une lectrice."""
+
+    def test_delai(self):
+        from infra.ouvertures import classer
+        self.assertEqual(classer("FR-ORANGE France Telecom", "Mozilla/5.0 (Windows NT 10.0)", 17)[0], "machine")
+        self.assertEqual(classer("FR-ORANGE France Telecom", "Mozilla/5.0 (Windows NT 10.0)", 2400)[0], "humain")
+        self.assertEqual(classer("FR-ORANGE France Telecom", "Mozilla/5.0 (Windows NT 10.0)")[0], "humain")
+
+
 class FamillesMx(unittest.TestCase):
     def test_familles(self):
         self.assertEqual(famille_de_mx("aspmx.l.google.com alt1.aspmx.l.google.com"), "google_pro")

@@ -45,7 +45,9 @@ _PASSERELLES = re.compile(r"proofpoint|mimecast|barracuda|cisco|ironport|forcepo
 # Hébergeurs : un robot le plus souvent, mais une personne peut y passer (Outlook web via Microsoft,
 # iCloud Private Relay via Cloudflare/Akamai/Fastly) — on ne tranche que s'il y a une autre preuve.
 _HEBERGEURS = re.compile(r"microsoft|msft|azure|google|amazon|aws|digitalocean|hetzner|linode|akamai|cloudflare|"
-                         r"fastly|scaleway|online s\.a\.s|netcup|ionos|contabo|leaseweb|oracle", re.I)
+                         r"fastly|scaleway|online s\.a\.s|netcup|ionos|contabo|leaseweb|oracle|"
+                         r"\bcloud\b|hosting|datacent|\bserver|\bvps\b|colo|cie-us", re.I)
+RAFALE_S = 30         # 3 liens différents en 30 s : un antivirus qui visite tout (22/10 : 10 « humains » de ce type)
 # Logiciels automatiques (revue du 21/10, n°5) : un vrai clic vient d'un navigateur.
 _UA_ROBOT = re.compile(r"bot\b|crawl|spider|curl|wget|python|java/|go-http|okhttp|headless|scan|preview|"
                        r"facebookexternalhit|slack|whatsapp|discord|axios|node-fetch", re.I)
@@ -125,11 +127,35 @@ def _secondes_depuis_envoi(email: str) -> float | None:
         return None
 
 
-def evaluer(kind: str, email: str, ip: str, ua: str) -> dict:
+def _rafale(email: str, url: str) -> int:
+    """Nombre de liens DIFFÉRENTS (celui-ci compris) cliqués par ce contact dans les RAFALE_S dernières secondes.
+    Si c'est une rafale, les clics précédents de la rafale sont reclassés robot eux aussi."""
+    try:
+        import pool_pg
+        r = pool_pg._q("""SELECT count(DISTINCT COALESCE(meta->>'url', url, '')) FROM email_events
+                           WHERE email = %(e)s AND event_type = 'click'
+                             AND occurred_at > now() - make_interval(secs => %(s)s)
+                             AND COALESCE(meta->>'url', url, '') <> %(u)s""",
+                       {"e": (email or "").strip().lower(), "s": RAFALE_S, "u": url or ""})
+        n = int(r[0][0] or 0) + 1
+        if n >= 3:
+            pool_pg._ecrire("""UPDATE email_events
+                                  SET meta = meta || '{"verdict": "robot", "proxy": true, "raison": "rafale de liens (antivirus)"}'::jsonb
+                                WHERE email = %(e)s AND event_type = 'click'
+                                  AND occurred_at > now() - make_interval(secs => %(s)s)""",
+                            {"e": (email or "").strip().lower(), "s": RAFALE_S})
+        return n
+    except Exception:  # noqa: BLE001
+        return 1
+
+
+def evaluer(kind: str, email: str, ip: str, ua: str, url: str = "") -> dict:
     """Le meta à journaliser avec l'événement : ip, logiciel, délai, organisation, verdict, raison."""
     org = _organisation(ip)
     secondes = _secondes_depuis_envoi(email)
     verdict, raison = classer(kind, ip, ua, secondes, org)
+    if kind == "click" and verdict != ROBOT and _rafale(email, url) >= 3:
+        verdict, raison = ROBOT, f"rafale : 3 liens ou plus en {RAFALE_S} s (antivirus)"
     return {"ip": ip or None, "ua": (ua or "")[:300] or None, "org": org[:120] or None,
             "secondes_depuis_envoi": int(secondes) if secondes is not None else None,
             "verdict": verdict, "raison": raison,

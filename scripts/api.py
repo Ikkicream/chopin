@@ -3866,7 +3866,7 @@ def _enregistrer_clic(email: str, site: str, campaign_id: str, info: dict,
     meta = None
     try:
         import robots_suivi
-        meta = robots_suivi.evaluer("click", email, ip, ua)
+        meta = robots_suivi.evaluer("click", email, ip, ua, (info.get("dest_url") or "")[:300])
         meta["url"] = (info.get("dest_url") or "")[:300]
     except Exception as _rs:  # noqa: BLE001
         print(f"[track][click] verdict indisponible : {_rs}")
@@ -7541,7 +7541,9 @@ def api_campaign_channels(site: str):
     _per_box = (f"{_caps[0]}" if len(_caps) == 1 else f"{_caps[0]}–{_caps[-1]}") if _caps else "0"
     return {"channels": [
         {"key": "emelia", "label": "Cold email", "sub": "Emelia",
-         "enabled": (emelia_caps.get("plateau") or 0) > 0,
+         # Emelia ARCHIVÉE le 22/10/2026 (Camille : « on abandonne Emelia, ça ne marche pas ») :
+         # le canal reste lisible pour l'historique, mais ne peut plus être choisi.
+         "enabled": False, "archive": True,
          "daily_cap": emelia_caps.get("plateau") or 0,
          "note": "Séquence à froid, plafonnée au warmup des expéditeurs."},
         {"key": "sweego", "label": "Masse", "sub": "Sweego",

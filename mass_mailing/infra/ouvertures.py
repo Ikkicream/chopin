@@ -72,14 +72,22 @@ def organisation(ip: str) -> str:
     return o
 
 
-def classer(org: str, ua: str) -> tuple[str, str]:
-    """Fonction PURE : (verdict, source) d'UN événement d'ouverture."""
+DELAI_MACHINE = 60   # secondes après la livraison : en deçà, une « box » est une passerelle d'entreprise
+
+
+def classer(org: str, ua: str, secondes: float | None = None) -> tuple[str, str]:
+    """Fonction PURE : (verdict, source) d'UN événement d'ouverture. `secondes` = délai depuis la
+    livraison (22/10/2026) : une ouverture « box ou réseau d'entreprise » 17 s après la livraison était
+    la passerelle de sécurité de l'agence sortant par sa connexion internet, pas une lectrice."""
     ua = ua or ""
+    rapide = secondes is not None and secondes < DELAI_MACHINE
     if "ggpht" in ua or "GoogleImageProxy" in ua:
         return HUMAIN, "Gmail (proxy d’images)"
     if "ms-office" in ua or "Microsoft Outlook" in ua:
         return HUMAIN, "Outlook bureau"
     if org and _FAI.search(org):
+        if rapide:
+            return MACHINE, f"passerelle d’entreprise ({int(secondes)} s après la livraison)"
         return HUMAIN, "box ou réseau d’entreprise"
     if ua.strip() == "Mozilla/5.0" and (not org or _RELAIS_APPLE.search(org)):
         return APPLE, "Apple Mail (préchargement)"

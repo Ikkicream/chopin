@@ -86,7 +86,9 @@ class PlafondDomaine(unittest.TestCase):
     def test_jamais_au_dela_de_la_capacite(self):
         cand = {"gmail": [(i, "gmail.com") for i in range(50)], "orange": [(100 + i, "orange.fr") for i in range(50)]}
         pris = choisir(cand, {"gmail": 40, "orange": 40}, {"gmail": 40, "orange": 40}, ["gmail", "orange"])
-        self.assertEqual((len(pris["gmail"]), len(pris["orange"])), (8, 8))
+        # Deux domaines seulement : aucune vague ne peut tenir 10 % par domaine au-delà d'1 mail
+        # chacun (règle de Camille, appliquée sur la vague RÉELLE depuis le 22/10/2026).
+        self.assertEqual((len(pris["gmail"]), len(pris["orange"])), (1, 1))
 
 
 
@@ -110,6 +112,13 @@ class MoteurComplet(unittest.TestCase):
         cand = {"orange": [(i, f"o{i}.fr") for i in range(50)], "autres": [(100 + i, f"d{i}.fr") for i in range(200)]}
         pris = choisir(cand, {"orange": 40, "autres": 48}, {"orange": 40, "autres": 100}, ["orange", "autres"], pl)
         self.assertEqual(len(pris["orange"]), 12)
+
+    def test_plafond_sur_la_vague_reelle(self):
+        # Vague prévue à 120 mais seulement 30 candidats dont 20 du même domaine : 10 % de la vague RÉELLE.
+        cand = {"autres": [(i, "wanadoo.fr") for i in range(20)] + [(100 + i, f"d{i}.fr") for i in range(10)]}
+        pris = choisir(cand, {"autres": 120}, {"autres": 120}, ["autres"])["autres"]
+        n_wanadoo = sum(1 for i in pris if i < 100)
+        self.assertLessEqual(n_wanadoo, max(1, int(len(pris) * 0.10)), f"{n_wanadoo} sur {len(pris)}")
 
     def test_domaines_bloques(self):
         st = {"orpi.com": {"envoyes": 20, "rebonds": 3, "plaintes": 0}, "foncia.fr": {"envoyes": 80, "rebonds": 3, "plaintes": 0},

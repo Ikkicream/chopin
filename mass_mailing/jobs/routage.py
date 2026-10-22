@@ -244,6 +244,19 @@ def domaines_a_bloquer(stats: dict[str, dict], deja: dict[str, str]) -> dict[str
 
 def choisir(candidats: dict[str, list[tuple[int, str]]], volumes: dict[str, int], maxima: dict[str, int],
             ordre: list[str], plafonds: dict[str, int] | None = None, bloques: set[str] | None = None) -> dict[str, list[int]]:
+    """Le plafond de 10 % se calcule sur la vague RÉELLE (22/10/2026 : vague 40 prévue à ~125,
+    partie à 75 → wanadoo.fr à 16 %). On resserre jusqu'à ce que la vague tienne la règle."""
+    total = sum(volumes.values())
+    for _ in range(4):
+        pris = _choisir(candidats, volumes, maxima, ordre, plafonds, bloques, total)
+        n = sum(len(v) for v in pris.values())
+        if n >= total or plafond_domaine(n) >= plafond_domaine(total):
+            return pris
+        total = n
+    return pris
+
+
+def _choisir(candidats, volumes, maxima, ordre, plafonds, bloques, total) -> dict[str, list[int]]:
     """Fonction PURE : destinataires d'une vague, aucun domaine au-delà de PART_MAX_DOMAINE.
     candidats : {groupe: [(id, domaine)]} dans l'ordre de préférence ; volumes : ce que le plan donne
     à chaque messagerie ; maxima : ce que sa capacité permet (avant warm-up) ; ordre : priorité.
@@ -252,7 +265,6 @@ def choisir(candidats: dict[str, list[tuple[int, str]]], volumes: dict[str, int]
     bloques : domaines qui ne reçoivent plus rien (plainte, rebonds)."""
     plafonds = plafonds or {}
     bloques = bloques or set()
-    total = sum(volumes.values())
     cap = plafond_domaine(total)
     par_dom: dict[str, int] = {}
     pris: dict[str, list[int]] = {g: [] for g in ordre}
@@ -324,7 +336,7 @@ def analyser_vague_precedente(campaign_id: str, identite: str) -> str | None:
     """Avant chaque vague : bilan de la vague d'avant (21/10/2026, Camille : « tu n'as même pas analysé
     la vague d'avant »). Écrit dans le journal de la campagne ; le taux humain qui en sort pilote déjà
     la priorité de la vague suivante."""
-    prec = pg.ligne("""SELECT numero, min(at) AS at, array_agg(DISTINCT sending_batch_id) FILTER (WHERE sending_batch_id IS NOT NULL) AS lots
+    prec = pg.ligne("""SELECT numero, min(at) AS at, array_agg(DISTINCT sending_batch_id::text) FILTER (WHERE sending_batch_id IS NOT NULL) AS lots
                          FROM routage_vagues WHERE campaign_id = %(c)s GROUP BY numero ORDER BY numero DESC LIMIT 1""",
                     {"c": campaign_id})
     if not prec or not prec["lots"]:

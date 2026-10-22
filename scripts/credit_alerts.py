@@ -86,9 +86,8 @@ def _read_balances() -> dict:
     """Soldes LIVE par fournisseur. None = illisible (on n'alerte alors PAS)."""
     out: dict = {}
     try:
-        import emelia_credits
-        live = emelia_credits.fetch_live_balance()
-        out["emelia"] = live.get("remaining") if live.get("ok") else None
+        # Emelia archivée le 22/10/2026 : plus d'appel à son API, plus d'alerte de crédits.
+        raise RuntimeError("Emelia archivée")
     except Exception:  # noqa: BLE001
         out["emelia"] = None
     try:
