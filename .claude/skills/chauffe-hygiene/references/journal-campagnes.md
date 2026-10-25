@@ -4,25 +4,25 @@
 > `../SKILL.md` § 5. « Humaines » = ouverture au moins 60 s après la livraison (règle grossière) ;
 > « Qui ouvre » = classement par IP + logiciel (infra/ouvertures.py), à préférer quand il existe.
 
-## PIRAINO — espace interne — photo du 2026-10-24
+## PIRAINO — espace interne — photo du 2026-10-25
 - Statut **completed** · début 2026-10-15 · expéditeur `info@news.leclientroi.email` · objet « Visitez une maison PIRAINO SIGNATURE »
-- Envoyés **1659** · livrés 1647 (99.3 %) · rebonds durs 0 (0.0 %) · doux 0 · plaintes 2 · désinscrits 6
-- Ouvertures : brutes 525 (31.9 %) · **humaines 522 (31.7 %)** · en moins de 60 s 1 · clics humains 12
+- Envoyés **1659** · livrés 1647 (99.3 %) · rebonds durs 0 (0.0 %) · doux 0 · plaintes 2 · désinscrits 7
+- Ouvertures : brutes 526 (31.9 %) · **humaines 521 (31.6 %)** · en moins de 60 s 2 · clics humains 11
 - Pro 5 → 20.0 % · perso 1654 → 31.7 %
-- Webmails : GMX 2 → 0.0 % · SFR 33 → 6.1 % · Gmail 553 → 87.1 % · Yahoo / AOL 239 → 0.0 % · Autres (B2B…) 5 → 20.0 % · iCloud 19 → 0.0 % · Orange 133 → 23.5 % · La Poste 34 → 8.8 %
+- Webmails : GMX 2 → 0.0 % · SFR 33 → 6.1 % · Gmail 553 → 87.1 % · Yahoo / AOL 239 → 0.0 % · Autres (B2B…) 5 → 20.0 % · iCloud 19 → 0.0 % · Orange 133 → 22.7 % · La Poste 34 → 8.8 %
 - Alertes : aucune
 
-## Kick off Zylio — espace zylio — photo du 2026-10-24
+## Kick off Zylio — espace zylio — photo du 2026-10-25
 - Statut **sending** · début 2026-10-13 · expéditeur `hello@news.zylio.email` · objet « Comparatif de devis avant AG »
-- Envoyés **2317** · livrés 2299 (99.2 %) · rebonds durs 0 (0.0 %) · doux 54 · plaintes 0 · désinscrits 0
-- Ouvertures : brutes 535 (23.3 %) · **humaines 263 (11.4 %)** · en moins de 60 s 260 · clics humains 16
-- **Qui ouvre (IP + logiciel)** : humains sûrs **122 (5.3 %)** · Apple Mail 135 (lu ou non : inconnu) · machines 278 · sources : apple · Apple Mail (préchargement) 188, machine · GOOGLE 127, machine · MSFT 126, humain · box ou réseau d’entreprise 101, humain · Outlook bureau 71, machine · cloud 20
-- Humains sûrs par webmail : Orange 31/274 · OVH (pro) 29/256 · Autres (B2B…) 28/364 · Passerelles de sécurité (pro) 22/358 · Microsoft 365 (pro) 5/222 · SFR 2/45 · Gmail 2/537 · Google Workspace (pro) 2/152 · La Poste 1/7
-- Pro 1361 → 14.1 % · perso 956 → 7.6 %
-- Webmails : GMX 1 → 0.0 % · OVH (pro) 256 → 24.2 % · SFR 45 → 13.3 % · Gmail 538 → 0.4 % · Yahoo / AOL 74 → 5.7 % · Autres (B2B…) 372 → 20.6 % · iCloud 8 → 0.0 % · Orange 277 → 21.2 %
-- Alertes : 48.6 % des ouvertures en moins de 60 s (antivirus) : le taux brut ment
+- Envoyés **2317** · livrés 2299 (99.2 %) · rebonds durs 0 (0.0 %) · doux 55 · plaintes 0 · désinscrits 0
+- Ouvertures : brutes 540 (23.5 %) · **humaines 268 (11.7 %)** · en moins de 60 s 260 · clics humains 19
+- **Qui ouvre (IP + logiciel)** : humains sûrs **123 (5.4 %)** · Apple Mail 141 (lu ou non : inconnu) · machines 276 · sources : apple · Apple Mail (préchargement) 198, machine · GOOGLE 127, machine · MSFT 126, humain · box ou réseau d’entreprise 104, humain · Outlook bureau 72, machine · cloud 20
+- Humains sûrs par webmail : Orange 31/274 · OVH (pro) 30/256 · Autres (B2B…) 28/364 · Passerelles de sécurité (pro) 22/358 · Microsoft 365 (pro) 5/222 · SFR 2/45 · Gmail 2/537 · Google Workspace (pro) 2/152 · La Poste 1/7
+- Pro 1361 → 14.5 % · perso 956 → 7.6 %
+- Webmails : GMX 1 → 0.0 % · OVH (pro) 256 → 25.0 % · SFR 45 → 13.3 % · Gmail 538 → 0.4 % · Yahoo / AOL 74 → 5.7 % · Autres (B2B…) 372 → 21.2 % · iCloud 8 → 0.0 % · Orange 277 → 21.2 %
+- Alertes : 48.1 % des ouvertures en moins de 60 s (antivirus) : le taux brut ment
 
-## Omoda Janecoo 7 Valenciennes — espace interne — photo du 2026-10-24
+## Omoda Janecoo 7 Valenciennes — espace interne — photo du 2026-10-25
 - Statut **cancelled** · début 2026-09-27 · expéditeur `—` · objet « JAECOO 7 en stock à Valenciennes dès 349 €/mois »
 - Envoyés **1860** · livrés 1855 (99.7 %) · rebonds durs 0 (0.0 %) · doux 0 · plaintes 2 · désinscrits 9
 - Ouvertures : brutes 87 (4.7 %) · **humaines 70 (3.8 %)** · en moins de 60 s 2 · clics humains 10
@@ -30,7 +30,7 @@
 - Webmails : GMX 2 → 0.0 % · SFR 66 → 6.1 % · Gmail 644 → 0.3 % · Yahoo / AOL 10 → 0.0 % · Autres (B2B…) 4 → 0.0 % · iCloud 29 → 0.0 % · Orange 216 → 26.4 % · La Poste 64 → 6.2 %
 - Alertes : aucune
 
-## Test unitaire 3 — 100 adresses — espace interne — photo du 2026-10-24
+## Test unitaire 3 — 100 adresses — espace interne — photo du 2026-10-25
 - Statut **completed** · début 2026-09-26 · expéditeur `—` · objet « JAECOO 7 en stock à Valenciennes dès 349 €/mois »
 - Envoyés **100** · livrés 98 (98.0 %) · rebonds durs 0 (0.0 %) · doux 0 · plaintes 0 · désinscrits 0
 - Ouvertures : brutes 3 (3.1 %) · **humaines 2 (2.0 %)** · en moins de 60 s 0 · clics humains 0
@@ -38,7 +38,7 @@
 - Webmails : SFR 8 → 0.0 % · Gmail 30 → 0.0 % · Yahoo / AOL 11 → 0.0 % · Orange 8 → 25.0 % · La Poste 4 → 0.0 % · Outlook / Hotmail 39 → 0.0 %
 - Alertes : aucune
 
-## Test unitaire 4 — 200 adresses — espace interne — photo du 2026-10-24
+## Test unitaire 4 — 200 adresses — espace interne — photo du 2026-10-25
 - Statut **completed** · début 2026-09-26 · expéditeur `—` · objet « JAECOO 7 en stock à Valenciennes dès 349 €/mois »
 - Envoyés **198** · livrés 196 (99.0 %) · rebonds durs 0 (0.0 %) · doux 0 · plaintes 0 · désinscrits 2
 - Ouvertures : brutes 12 (6.1 %) · **humaines 11 (5.6 %)** · en moins de 60 s 0 · clics humains 0
@@ -46,7 +46,7 @@
 - Webmails : SFR 5 → 20.0 % · Gmail 63 → 0.0 % · Yahoo / AOL 27 → 0.0 % · Autres (B2B…) 1 → 0.0 % · iCloud 2 → 0.0 % · Orange 28 → 25.0 % · La Poste 6 → 33.3 % · Outlook / Hotmail 65 → 1.5 %
 - Alertes : désinscriptions 1.0 % > 1 %
 
-## Test unitaire 2 — 10 adresses — espace interne — photo du 2026-10-24
+## Test unitaire 2 — 10 adresses — espace interne — photo du 2026-10-25
 - Statut **completed** · début 2026-09-26 · expéditeur `—` · objet « JAECOO 7 en stock à Valenciennes dès 349 €/mois »
 - Envoyés **10** · livrés 10 (100.0 %) · rebonds durs 0 (0.0 %) · doux 0 · plaintes 0 · désinscrits 0
 - Ouvertures : brutes 0 (0.0 %) · **humaines 0 (0.0 %)** · en moins de 60 s 0 · clics humains 0
@@ -54,7 +54,7 @@
 - Webmails : Gmail 4 → 0.0 % · Yahoo / AOL 1 → 0.0 % · Outlook / Hotmail 5 → 0.0 %
 - Alertes : aucune
 
-## Omoda Janecoo 7 Valenciennes (test Camille) — espace interne — photo du 2026-10-24
+## Omoda Janecoo 7 Valenciennes (test Camille) — espace interne — photo du 2026-10-25
 - Statut **completed** · début 2026-09-26 · expéditeur `—` · objet « JAECOO 7 en stock à Valenciennes dès 349 €/mois »
 - Envoyés **1** · livrés 1 (100.0 %) · rebonds durs 0 (0.0 %) · doux 0 · plaintes 0 · désinscrits 0
 - Ouvertures : brutes 1 (100.0 %) · **humaines 0 (0.0 %)** · en moins de 60 s 1 · clics humains 0
@@ -62,7 +62,7 @@
 - Webmails : Gmail 1 → 0.0 %
 - Alertes : aucune
 
-## Test unitaire 1 — 1 adresse — espace interne — photo du 2026-10-24
+## Test unitaire 1 — 1 adresse — espace interne — photo du 2026-10-25
 - Statut **completed** · début 2026-09-26 · expéditeur `—` · objet « JAECOO 7 en stock à Valenciennes dès 349 €/mois »
 - Envoyés **1** · livrés 1 (100.0 %) · rebonds durs 0 (0.0 %) · doux 0 · plaintes 0 · désinscrits 0
 - Ouvertures : brutes 0 (0.0 %) · **humaines 0 (0.0 %)** · en moins de 60 s 0 · clics humains 0
@@ -70,7 +70,7 @@
 - Webmails : Yahoo / AOL 1 → 0.0 %
 - Alertes : aucune
 
-## Test Mass Email — envoi réel — espace interne — photo du 2026-10-24
+## Test Mass Email — envoi réel — espace interne — photo du 2026-10-25
 - Statut **completed** · début 2026-09-25 · expéditeur `—` · objet « mass email »
 - Envoyés **1** · livrés 1 (100.0 %) · rebonds durs 0 (0.0 %) · doux 0 · plaintes 0 · désinscrits 0
 - Ouvertures : brutes 1 (100.0 %) · **humaines 0 (0.0 %)** · en moins de 60 s 1 · clics humains 0
