@@ -522,7 +522,7 @@ def assigner(site: str, email: str, vers: str | None, role: str, username: str) 
 #      PERSONNE. Se rabattre sur « le premier commercial venu » ferait changer de
 #      destinataire au premier compte créé, sans que personne ne l'ait décidé.
 
-COMMERCIAL_PAR_DEFAUT = "Romeo"
+COMMERCIAL_PAR_DEFAUT = "Sylvie"   # Romeo jusqu au 2026-10-26 : ses 547 rappels transférés à Sylvie
 AUTEUR_AUTO = "attribution-auto"
 
 _CACHE_DEFAUT: dict = {}

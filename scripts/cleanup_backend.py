@@ -311,9 +311,16 @@ def _q(sql, params=None):
 
 _NON_BL = "NOT COALESCE(global_blacklisted, false)"
 
+# « Non vérifié » = état `a_verifier`, pas seulement `mailnjoy_decision IS NULL`. Une adresse
+# rejetée SANS passer par Mailnjoy (tombstone, validateur local) garde un verdict NULL : elle
+# est déjà `ko`. Avec le seul critère NULL, le drain la reprenait à chaque lot — même LIMIT,
+# mêmes lignes — et tournait en rond : du 18/10 au 26/10, ~10 000 « supprimés » par nuit sur
+# les ~100 mêmes `ko`, et 4 999 vrais `a_verifier` (Basile, Serper) jamais atteints.
+_A_VERIFIER = "mailnjoy_decision IS NULL AND etat = 'a_verifier'"
+
 
 def _pg_count_unverified() -> int:
-    return int(_q(f"SELECT count(*) FROM contacts WHERE mailnjoy_decision IS NULL AND {_NON_BL}")[0][0])
+    return int(_q(f"SELECT count(*) FROM contacts WHERE {_A_VERIFIER} AND {_NON_BL}")[0][0])
 
 
 def _pg_count_stale(days: int = 180) -> int:
@@ -334,7 +341,7 @@ def _pg_list_pool(limit: int = 500) -> list[dict]:
 
 def _pg_list_for_cleanup(mode: str, days: int = 180, limit: int = 200) -> list[dict]:
     if mode == "unverified":
-        cond = "mailnjoy_decision IS NULL"
+        cond = _A_VERIFIER
     elif mode == "error":
         cond = "mailnjoy_decision IS NOT NULL AND mailnjoy_decision <> 'valid'"
     else:
