@@ -84,6 +84,14 @@ PAGES = [
     {"cle": "a_rappeler", "label": "À rappeler", "groupe": "Acquisition",
      "aide": "Ta liste d'appels du jour, avec le script et la fiche à portée de main.",
      "url": "/site/{site}/a-rappeler", "api": ["/api/sites/{site}/a-rappeler"]},
+    {"cle": "ma_boite", "label": "Ma boîte d'envoi", "groupe": "Acquisition",
+     "aide": "Ton Gmail professionnel connecté à Cheffer : contrôle SPF/DKIM/DMARC, chauffe "
+             "de la boîte et ce que tu peux envoyer aujourd'hui.",
+     "url": "/site/{site}/ma-boite", "api": ["/api/sites/{site}/ma-boite"]},
+    {"cle": "mes_campagnes", "label": "Mes campagnes", "groupe": "Acquisition",
+     "aide": "Tes campagnes d'emails envoyées depuis ta boîte Gmail, à tes contacts attribués, "
+             "au rythme de la chauffe.",
+     "url": "/site/{site}/mes-campagnes", "api": ["/api/sites/{site}/mes-campagnes"]},
     {"cle": "mon_activite", "label": "Mon activité (commercial)", "groupe": "Acquisition",
      "aide": "Ce que TU as fait : appels passés, rendez-vous pris, contacts qui te sont attribués.",
      "url": "/site/{site}/mon-activite", "api": ["/api/sites/{site}/mon-activite"]},
@@ -244,10 +252,11 @@ GROUPES = ["Pilotage", "Acquisition", "Ventes", "Campagnes", "Contenu & SEO",
 DEFAUT = {
     "admin": [p["cle"] for p in PAGES if p["groupe"] != "Administration"]
              + ["admin_secteurs", "admin_pression", "admin_etat_technique"],
-    "user": ["dashboard", "vision", "statistiques", "contacts", "a_rappeler", "booking", "mon_activite",
-             "campagnes", "segments", "cold_email", "newsletters", "articles",
+    "user": ["dashboard", "vision", "statistiques", "contacts", "a_rappeler", "booking", "mon_activite", "ma_boite",
+             "mes_campagnes", "campagnes", "segments", "cold_email", "newsletters", "articles",
              "opportunites", "ventes"],
-    "commercial": ["mon_activite", "a_rappeler", "booking", "contacts", "opportunites"],
+    "commercial": ["mon_activite", "a_rappeler", "booking", "contacts", "opportunites",
+                   "ma_boite", "mes_campagnes"],
     "contenu": ["articles", "seo", "seo_strategy", "tag", "newsletters"],
     "strategie": ["seo", "seo_strategy", "statistiques", "vision", "admin_secteurs"],
 }

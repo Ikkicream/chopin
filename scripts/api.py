@@ -129,6 +129,8 @@ def _load_env_keys() -> dict:
 _AUTH_OPEN_PATHS = {
     "/api/auth/login", "/api/auth/me", "/api/auth/mfa/login",
     "/api/auth/mfa/setup-start", "/api/auth/mfa/setup-confirm",
+    # Connexion Google : le contrôle (state, jeton Google, domaine) est fait dans le handler.
+    "/api/auth/google/etat", "/api/auth/google/start", "/api/auth/google/callback",
     # État de maintenance : lu par la page de login AVANT toute authentification. En lecture
     # seule, sans donnée sensible (un booléen et un message d'accueil).
     "/api/maintenance",
@@ -2921,6 +2923,70 @@ async def api_auth_login(request: Request):
     user_agent = request.headers.get("user-agent", "")[:100]
     auth_log_login(result.get("user_id", ""), result.get("username", ""), client_ip, user_agent)
     return {"ok": True, **result}
+
+# ── Connexion avec Google (2026-10-27) ──────────────────────────────────────
+# Remplace le code Authenticator pour les comptes Workspace : la validation en 2 étapes
+# est faite par Google (cf. auth_google.py).
+
+@app.get("/api/auth/google/etat")
+async def api_auth_google_etat():
+    import auth_google
+    return {"actif": auth_google.actif()}
+
+
+@app.get("/api/auth/google/start")
+async def api_auth_google_start():
+    from fastapi.responses import RedirectResponse
+    import auth_google
+    if not auth_google.actif():
+        return RedirectResponse("/login?google=non_configure", status_code=302)
+    url, state = auth_google.debut()
+    rep = RedirectResponse(url, status_code=302)
+    rep.set_cookie(auth_google.COOKIE, state, max_age=auth_google.DUREE_STATE_S,
+                   httponly=True, secure=True, samesite="lax", path="/api/auth/google")
+    return rep
+
+
+@app.get("/api/auth/google/callback")
+async def api_auth_google_callback(request: Request):
+    from fastapi.responses import RedirectResponse
+    import auth_google
+    from auth_backend import login_google
+
+    def echec(code: str):
+        rep = RedirectResponse(f"/login?google={code}", status_code=302)
+        rep.delete_cookie(auth_google.COOKIE, path="/api/auth/google")
+        return rep
+
+    if request.query_params.get("error"):
+        return echec("annule")
+    ip = _real_ip(request)
+    verdict = auth_google.verifier_retour(
+        request.query_params.get("code", ""),
+        request.query_params.get("state", ""),
+        request.cookies.get(auth_google.COOKIE, ""),
+    )
+    if verdict.get("erreur"):
+        return echec(verdict["erreur"])
+    result = login_google(verdict["email"], ip=ip)
+    if result.get("error"):
+        return echec(result["error"])
+
+    # Même règle que la connexion par mot de passe : en maintenance, admins seulement.
+    try:
+        import maintenance_backend as _maint
+        if not _maint.login_allowed(result.get("role", "")):
+            auth_logout(result["token"])
+            return echec("maintenance")
+    except ImportError:
+        pass
+
+    auth_log_login(result["user_id"], result["username"], ip,
+                   (request.headers.get("user-agent", "")[:90] + " [google]"))
+    rep = RedirectResponse(f"/login/google#token={result['token']}", status_code=302)
+    rep.delete_cookie(auth_google.COOKIE, path="/api/auth/google")
+    return rep
+
 
 @app.post("/api/auth/logout")
 async def api_auth_logout(request: Request):
@@ -6394,6 +6460,163 @@ def api_plaquette_publique(site: str, secteur: str, societe: str = ""):
         "Content-Disposition": f'inline; filename="{pl.nom_fichier(secteur)}"',
         "Cache-Control": "public, max-age=3600",
     })
+
+
+# ── Ma boîte d'envoi : le Gmail Workspace du commercial (lot 1, 2026-10-26) ───
+# Chaque utilisateur ne voit et ne règle que SA boîte : la clé est le username de la
+# session, jamais un paramètre. Le mot de passe d'application ne ressort jamais.
+def _boite_qui(request: Request):
+    sys.path.insert(0, str(BASE_DIR / "scripts"))
+    import boite_commercial as bc
+    role, user = _qui(request)
+    return bc, user
+
+
+@app.get("/api/sites/{site}/ma-boite")
+def api_ma_boite(site: str, request: Request, controle: int = 0):
+    """`controle=1` : refaire DNS + SMTP (appelé à l'ouverture de session, gardé 10 min)."""
+    from fastapi.responses import JSONResponse
+    bc, user = _boite_qui(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "session requise"})
+    try:
+        return bc.etat(user, controler=bool(controle))
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={"error": str(e)[:200]})
+
+
+@app.post("/api/sites/{site}/ma-boite/connecter")
+async def api_ma_boite_connecter(site: str, request: Request):
+    from fastapi.responses import JSONResponse
+    bc, user = _boite_qui(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "session requise"})
+    b = await request.json()
+    try:
+        return bc.connecter(user, site, b.get("email") or "", b.get("mot_de_passe") or "",
+                            b.get("nom_affiche") or "")
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": str(e)[:200]}
+
+
+@app.post("/api/sites/{site}/ma-boite/deconnecter")
+def api_ma_boite_deconnecter(site: str, request: Request):
+    from fastapi.responses import JSONResponse
+    bc, user = _boite_qui(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "session requise"})
+    return bc.deconnecter(user)
+
+
+@app.post("/api/sites/{site}/ma-boite/accueil-vu")
+def api_ma_boite_accueil_vu(site: str, request: Request):
+    from fastapi.responses import JSONResponse
+    bc, user = _boite_qui(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "session requise"})
+    return bc.accueil_vu(user, site)
+
+
+# ── Mes campagnes : envoi depuis la boîte Gmail du commercial (lot 2, 2026-10-27) ──
+# L'utilisateur vient TOUJOURS de la session ; le module refuse tout contact qui n'est pas
+# attribué à cet utilisateur sur ce site (cf. campagne_commerciale.py).
+
+def _campagnes_qui(request: Request):
+    sys.path.insert(0, str(BASE_DIR / "scripts"))
+    import campagne_commerciale as cc
+    role, user = _qui(request)
+    return cc, user
+
+
+def _campagnes_reponse(res):
+    from fastapi.responses import JSONResponse
+    if res is None:
+        return JSONResponse(status_code=404, content={"error": "Campagne introuvable."})
+    if isinstance(res, dict) and res.get("error"):
+        return JSONResponse(status_code=400, content=res)
+    return res
+
+
+@app.get("/api/sites/{site}/mes-campagnes")
+def api_mes_campagnes(site: str, request: Request):
+    from fastapi.responses import JSONResponse
+    cc, user = _campagnes_qui(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "session requise"})
+    return {"campagnes": cc.lister(user, site), "boite": cc.capacite(user, site)}
+
+
+@app.get("/api/sites/{site}/mes-campagnes/contacts")
+def api_mes_campagnes_contacts(site: str, request: Request):
+    from fastapi.responses import JSONResponse
+    cc, user = _campagnes_qui(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "session requise"})
+    return {"contacts": cc.contacts_eligibles(user, site)}
+
+
+@app.post("/api/sites/{site}/mes-campagnes/apercu")
+async def api_mes_campagnes_apercu(site: str, request: Request):
+    from fastapi.responses import JSONResponse
+    cc, user = _campagnes_qui(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "session requise"})
+    d = await request.json()
+    return cc.apercu(user, site, d.get("sujet", ""), d.get("corps", ""), d.get("email"))
+
+
+@app.post("/api/sites/{site}/mes-campagnes")
+async def api_mes_campagnes_creer(site: str, request: Request):
+    from fastapi.responses import JSONResponse
+    cc, user = _campagnes_qui(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "session requise"})
+    d = await request.json()
+    return _campagnes_reponse(cc.creer(user, site, d.get("nom", ""), d.get("sujet", ""),
+                                       d.get("corps", ""), d.get("emails") or []))
+
+
+@app.get("/api/sites/{site}/mes-campagnes/statistiques")
+def api_mes_campagnes_stats(site: str, request: Request):
+    from fastapi.responses import JSONResponse
+    cc, user = _campagnes_qui(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "session requise"})
+    return {"campagnes": cc.statistiques(user, site)}
+
+
+@app.get("/api/sites/{site}/mes-campagnes/{cid}/engages")
+def api_mes_campagnes_engages(site: str, cid: str, request: Request):
+    from fastapi.responses import JSONResponse
+    cc, user = _campagnes_qui(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "session requise"})
+    res = cc.engages(user, cid)
+    return _campagnes_reponse(None if res is None else {"contacts": res})
+
+
+@app.get("/api/sites/{site}/mes-campagnes/{cid}")
+def api_mes_campagnes_detail(site: str, cid: str, request: Request):
+    from fastapi.responses import JSONResponse
+    cc, user = _campagnes_qui(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "session requise"})
+    return _campagnes_reponse(cc.detail(user, cid))
+
+
+@app.post("/api/sites/{site}/mes-campagnes/{cid}/{action}")
+async def api_mes_campagnes_action(site: str, cid: str, action: str, request: Request):
+    from fastapi.responses import JSONResponse
+    cc, user = _campagnes_qui(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "session requise"})
+    if action == "modifier":
+        d = await request.json()
+        return _campagnes_reponse(cc.modifier(user, cid, d.get("nom", ""), d.get("sujet", ""),
+                                              d.get("corps", "")))
+    if action == "supprimer":
+        return _campagnes_reponse(cc.supprimer(user, cid))
+    return _campagnes_reponse(cc.changer_statut(user, cid, action))
 
 
 @app.post("/api/sites/{site}/opportunites")

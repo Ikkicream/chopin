@@ -87,6 +87,12 @@ def _ensure_schema() -> None:
             conn.execute("ALTER TABLE users ADD COLUMN totp_enabled BOOLEAN DEFAULT FALSE")
         if "disabled" not in existing_cols:
             conn.execute("ALTER TABLE users ADD COLUMN disabled BOOLEAN DEFAULT FALSE")
+        # Connexion Google (2026-10-27) : l'adresse Workspace peut différer de l'email de contact.
+        if "email_google" not in existing_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN email_google VARCHAR DEFAULT ''")
+        session_cols = {r[0] for r in conn.execute("DESCRIBE sessions").fetchall()}
+        if "methode" not in session_cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN methode VARCHAR DEFAULT 'mot_de_passe'")
     finally:
         conn.close()
     _SCHEMA_READY = True
@@ -212,7 +218,7 @@ def delete_user(user_id):
 def update_user(user_id, data):
     conn = get_db()
     fields, values = [], []
-    for k in ["role", "nom", "prenom", "email", "phone", "sites", "disabled"]:
+    for k in ["role", "nom", "prenom", "email", "email_google", "phone", "sites", "disabled"]:
         if k in data:
             fields.append(f"{k} = ?")
             values.append(data[k])
@@ -306,12 +312,56 @@ def login(username, password, totp_code: str = "", ip: str = ""):
     }
 
 
+def login_google(email: str, ip: str = ""):
+    """Ouvre une session pour l'adresse Google vérifiée par auth_google.
+
+    Pas de code TOTP ici : la validation en 2 étapes est faite par Google (elle est
+    obligatoire sur les comptes Workspace pour avoir un mot de passe d'application).
+    """
+    email = (email or "").strip().lower()
+    conn = get_db()
+    row = conn.execute(
+        "SELECT id, username, role, nom, prenom, sites, totp_enabled, COALESCE(disabled, FALSE) "
+        "FROM users WHERE lower(email_google) = ? OR lower(email) = ? "
+        "ORDER BY (lower(email_google) = ?) DESC LIMIT 1",
+        [email, email, email],
+    ).fetchone()
+    if not row:
+        conn.close()
+        _audit_log("AUTH_FAIL", ip=ip, username=email, extra="reason=google_unknown_user")
+        return {"error": "compte_inconnu"}
+    user_id, username, role, nom, prenom, sites, totp_enabled, disabled = row
+    if disabled:
+        conn.close()
+        _audit_log("AUTH_FAIL", ip=ip, username=username, extra="reason=account_disabled")
+        return {"error": "account_disabled"}
+
+    token = secrets.token_urlsafe(32)
+    now = datetime.now(timezone.utc)
+    conn.execute(
+        "INSERT INTO sessions (token, user_id, created_at, expires_at, methode) VALUES (?, ?, ?, ?, 'google')",
+        [token, user_id, now.isoformat(), (now + SESSION_TTL).isoformat()],
+    )
+    conn.execute("DELETE FROM sessions WHERE expires_at < ?", [now.isoformat()])
+    conn.close()
+    _audit_log("AUTH_OK", ip=ip, username=username, extra="via=google")
+
+    import json as _json
+    return {
+        "token": token, "user_id": user_id, "role": role,
+        "nom": nom, "prenom": prenom, "username": username,
+        "sites": _json.loads(sites) if sites else [], "mfa_enabled": bool(totp_enabled),
+        "methode": "google",
+    }
+
+
 def verify_session(token):
     if not token:
         return None
     conn = get_db()
     result = conn.execute("""
-        SELECT s.user_id, u.username, u.role, u.nom, u.prenom, u.phone, u.sites, u.totp_enabled
+        SELECT s.user_id, u.username, u.role, u.nom, u.prenom, u.phone, u.sites, u.totp_enabled,
+               COALESCE(s.methode, 'mot_de_passe')
         FROM sessions s JOIN users u ON s.user_id = u.id
         WHERE s.token = ? AND s.expires_at > ?
     """, [token, datetime.now(timezone.utc).isoformat()]).fetchone()
@@ -324,6 +374,7 @@ def verify_session(token):
         "user_id": result[0], "username": result[1], "role": result[2],
         "nom": result[3], "prenom": result[4], "phone": result[5] or "",
         "sites": sites_list, "mfa_enabled": bool(result[7]),
+        "methode": result[8],
     }
 
 

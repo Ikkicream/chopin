@@ -522,7 +522,7 @@ TRACK_BASE = os.environ.get("GENESIS_PUBLIC_URL", "https://api.cheffer.email").r
 
 
 def _add_tracking(html_str: str, site: str, email: str, campaign_id: str,
-                  suivi_ouverture: bool = True) -> str:
+                  suivi_ouverture: bool = True, channel: str = "maildoso") -> str:
     """Réécrit les liens http(s) vers /api/sweego/click (token par destinataire) et
     ajoute un pixel /api/track/open. Ignore désinscription, mailto, ancres et
     variables non résolues. En cas d'échec de création d'un token, le lien
@@ -542,7 +542,7 @@ def _add_tracking(html_str: str, site: str, email: str, campaign_id: str,
         if "{{" in url or "unsubscribe" in url.lower():
             return m.group(0)
         try:
-            tok = make_click_token(site, email, campaign_id, url, channel="maildoso")
+            tok = make_click_token(site, email, campaign_id, url, channel=channel)
             return f'{m.group(1)}"{TRACK_BASE}/api/sweego/click?t={tok}"'
         except Exception:
             return m.group(0)
@@ -551,7 +551,7 @@ def _add_tracking(html_str: str, site: str, email: str, campaign_id: str,
     if not suivi_ouverture:
         return out
     try:
-        tok_open = make_click_token(site, email, campaign_id, "pixel:open", channel="maildoso")
+        tok_open = make_click_token(site, email, campaign_id, "pixel:open", channel=channel)
         pixel = (f'<img src="{TRACK_BASE}/api/track/open?t={tok_open}" '
                  f'width="1" height="1" alt="" style="display:none">')
         out = out.replace("</body>", pixel + "</body>", 1) if "</body>" in out else out + pixel
@@ -647,7 +647,9 @@ def send_email(to_email: str, subject: str, text: str | None = None, html: str |
                          f"{int(ecoule)} s, minimum {ECART_MIN_BOITE} s",
                 "mailbox": mb["email"]}
 
-    password = _env().get(mb.get("password_ref") or "MAILDOSO_SMTP_PASSWORD", "")
+    # Boîte Gmail d'un commercial (2026-10-27) : le mot de passe d'application vient déchiffré
+    # de `boite_commercial`, pas du .env — une boîte par personne, connectée depuis l'écran.
+    password = mb.get("password") or _env().get(mb.get("password_ref") or "MAILDOSO_SMTP_PASSWORD", "")
     if not password:
         return {"ok": False, "error": f"secret {mb.get('password_ref')} absent du .env"}
 
@@ -704,8 +706,11 @@ def send_email(to_email: str, subject: str, text: str | None = None, html: str |
     # redirection) — SMTP n'offre rien nativement, on utilise l'infra de tokens Genesis.
     if html and campaign_id:
         try:
+            # Le canal voyage dans le jeton : les ouvertures et clics d'une boîte Gmail de
+            # commercial reviennent sous « gmail », pas mêlés aux boîtes Maildoso.
             html = _add_tracking(html, site, to_email, campaign_id,
-                                 suivi_ouverture=suivi_ouverture)
+                                 suivi_ouverture=suivi_ouverture,
+                                 channel="gmail" if mb.get("canal") == "gmail" else "maildoso")
         except Exception:
             pass
 
@@ -754,8 +759,9 @@ def send_email(to_email: str, subject: str, text: str | None = None, html: str |
             s.login(mb.get("username", mb["email"]), password)
             s.send_message(msg)
     except Exception as e:  # noqa: BLE001
-        _comptabiliser(site, campaign_id, mb["email"], to_email, subject, rfc_msgid,
-                       "error", str(e))
+        if mb.get("canal") != "gmail":
+            _comptabiliser(site, campaign_id, mb["email"], to_email, subject, rfc_msgid,
+                           "error", str(e))
         return {"ok": False, "error": f"smtp: {e}", "mailbox": mb["email"]}
 
     # ── Comptabilité : APRÈS l'envoi, donc jamais bloquante ──────────────────────
@@ -771,7 +777,21 @@ def send_email(to_email: str, subject: str, text: str | None = None, html: str |
     # (`expediteur.envoyes_aujourdhui`), plus dans `mailboxes.sent_today`. Elles ne
     # méritaient donc en aucun cas de coûter un lot.
     _DERNIER_ENVOI[mb["email"]] = time.time()
-    _comptabiliser(site, campaign_id, mb["email"], to_email, subject, rfc_msgid, "sent")
+    if mb.get("canal") == "gmail":
+        # Hors des tables Maildoso (compteurs, `maildoso_sent`) : ces chiffres-là ne doivent
+        # compter que les boîtes Maildoso. Le journal PostgreSQL, lui, voit tout — c'est lui
+        # qui porte la cadence de cette boîte et la règle des 120 jours pour tout le monde.
+        try:
+            import pg_sync
+            pg_sync.record_event(to_email, "sent", site, "gmail", mailbox=mb["email"],
+                                 provider_msg_id=rfc_msgid,
+                                 meta={"source": "gmail_commercial", "campagne": campaign_id or "",
+                                       "commercial": mb.get("utilisateur") or ""})
+        except Exception as e:  # noqa: BLE001
+            print(f"[maildoso] envoi Gmail de {mb['email']} parti mais NON journalisé "
+                  f"({type(e).__name__}: {e})", flush=True)
+    else:
+        _comptabiliser(site, campaign_id, mb["email"], to_email, subject, rfc_msgid, "sent")
     # Ce qui a RÉELLEMENT été transmis. Une pièce jointe qui n'arrive pas est invisible
     # côté serveur : sans cette liste, on en est réduit à croire le destinataire sur parole.
     parties = [f"{p.get_content_type()}"
