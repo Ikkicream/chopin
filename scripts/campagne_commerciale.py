@@ -75,7 +75,7 @@ def _pg():
 
 # ── Les contacts autorisés ────────────────────────────────────────────────────
 _ELIGIBLES_SQL = """
-    SELECT lower(f.email::text), c.prenom, c.nom, c.societe, c.city, f.statut
+    SELECT lower(f.email::text), c.prenom, c.nom, c.societe, c.city, f.statut, c.sectors
       FROM contact_followup f
       JOIN contacts c ON lower(c.email::text) = lower(f.email::text)
      WHERE f.assigned_to = %(u)s AND f.site_code = %(site)s
@@ -93,12 +93,13 @@ def contacts_eligibles(utilisateur: str, site: str) -> list[dict]:
                       {"u": utilisateur, "site": site, "ouverts": list(STATUTS_OUVERTS)})
     servis = journal_pg.recemment_servis([l[0] for l in lignes], SUPPRESSION_DAYS)
     vus, out = set(), []
-    for email, prenom, nom, societe, ville, statut in lignes:
+    for email, prenom, nom, societe, ville, statut, secteurs in lignes:
         if email in vus or email in servis:
             continue
         vus.add(email)
         out.append({"email": email, "prenom": prenom or "", "nom": nom or "",
-                    "societe": societe or "", "city": ville or "", "statut": statut})
+                    "societe": societe or "", "city": ville or "", "statut": statut,
+                    "secteur": (secteurs or [""])[0] or ""})
     return out
 
 
@@ -108,7 +109,7 @@ def _contact_autorise(utilisateur: str, site: str, email: str) -> dict | None:
                   "e": email.lower()})
     if not r:
         return None
-    email, prenom, nom, societe, ville, _ = r[0]
+    email, prenom, nom, societe, ville, _, _ = r[0]
     return {"email": email, "prenom": prenom or "", "nom": nom or "",
             "societe": societe or "", "city": ville or ""}
 
