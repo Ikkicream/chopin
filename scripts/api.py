@@ -6537,6 +6537,35 @@ def _campagnes_reponse(res):
     return res
 
 
+# ── Unibox lot 1 : « Mes réponses » (28/10/2026) ─────────────────────────────
+# Les réponses des prospects relevées dans le Gmail du commercial (scripts/unibox.py), en
+# lecture seule. Un commercial ne voit que les siennes ; un admin peut tout voir (?tous=1).
+def _unibox_qui(request: Request):
+    sys.path.insert(0, str(BASE_DIR / "scripts"))
+    import unibox
+    role, user = _qui(request)
+    return unibox, user, role in ("admin", "superadmin")
+
+
+@app.get("/api/sites/{site}/mes-reponses")
+def api_mes_reponses(site: str, request: Request, tous: int = 0):
+    from fastapi.responses import JSONResponse
+    ub, user, admin = _unibox_qui(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "session requise"})
+    return {**ub.lister(user, site, tous=bool(tous) and admin), "admin": admin}
+
+
+@app.post("/api/sites/{site}/mes-reponses/{ident}/lu")
+async def api_mes_reponses_lu(site: str, ident: int, request: Request):
+    from fastapi.responses import JSONResponse
+    ub, user, admin = _unibox_qui(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "session requise"})
+    corps = await request.json() if (await request.body()) else {}
+    return {"ok": ub.marquer_lu(user, ident, bool(corps.get("lu", True)), tous=admin)}
+
+
 @app.get("/api/sites/{site}/mes-campagnes")
 def api_mes_campagnes(site: str, request: Request):
     from fastapi.responses import JSONResponse

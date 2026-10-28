@@ -87,7 +87,7 @@ PAGES = [
     {"cle": "ma_boite", "label": "Ma boîte d'envoi", "groupe": "Acquisition",
      "aide": "Ton Gmail professionnel connecté à Cheffer : contrôle SPF/DKIM/DMARC, chauffe "
              "de la boîte et ce que tu peux envoyer aujourd'hui.",
-     "url": "/site/{site}/ma-boite", "api": ["/api/sites/{site}/ma-boite"]},
+     "url": "/site/{site}/ma-boite", "api": ["/api/sites/{site}/ma-boite", "/api/sites/{site}/mes-reponses"]},
     {"cle": "mes_campagnes", "label": "Mes campagnes", "groupe": "Acquisition",
      "aide": "Tes campagnes d'emails envoyées depuis ta boîte Gmail, à tes contacts attribués, "
              "au rythme de la chauffe.",
