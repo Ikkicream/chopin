@@ -95,8 +95,12 @@ def tester_smtp(email: str, mdp: str) -> tuple[bool, str]:
             s.login(email, _mdp_propre(mdp))
         return True, ""
     except smtplib.SMTPAuthenticationError:
-        return False, ("Google refuse ce mot de passe. Vérifie qu'il s'agit bien d'un mot de "
-                       "passe d'APPLICATION (16 lettres), pas de ton mot de passe habituel.")
+        # Vécu le 02/11 : plusieurs comptes Google ouverts dans Chrome, et la page Google
+        # s'ouvre sur le mauvais. Le mot de passe créé appartient alors à un AUTRE compte.
+        return False, (f"Gmail refuse ce mot de passe pour {email}. Soit ce n'est pas le mot "
+                       f"de passe d'APPLICATION (16 lettres) mais ton mot de passe habituel, soit "
+                       f"il a été créé sur un autre compte Google que {email} : recrée-le avec "
+                       f"le bouton de l'étape 3, qui ouvre Google sur le bon compte.")
     except (socket.timeout, OSError) as e:
         return False, f"Serveur Gmail injoignable ({type(e).__name__}). Réessaie dans un instant."
     except Exception as e:  # noqa: BLE001
@@ -281,12 +285,36 @@ def _recontroler(l: dict) -> dict:
     return _ligne(l["utilisateur"]) or l
 
 
+def email_pro(utilisateur: str) -> str:
+    """L'adresse Workspace connue du compte Cheffer (`email_google`, sinon `email`).
+
+    Elle pré-remplit le formulaire et, surtout, ouvre les pages Google sur le BON compte
+    (`?authuser=`) : avec plusieurs comptes dans Chrome, Google ouvre sinon le compte par
+    défaut — souvent le Gmail perso (vécu avec Sylvie le 02/11)."""
+    try:
+        import auth_backend
+        c = auth_backend.get_db()
+        try:
+            r = c.execute("SELECT email_google, email FROM users WHERE username = ?",
+                          [utilisateur]).fetchone()
+        finally:
+            c.close()
+    except Exception:  # noqa: BLE001
+        return ""
+    for e in (r or []):
+        e = (e or "").strip().lower()
+        if "@" in e and e.split("@")[-1] not in DOMAINES_PERSO:
+            return e
+    return ""
+
+
 def etat(utilisateur: str, controler: bool = False) -> dict:
     """Tout ce que l'écran et l'envoi doivent savoir. Le mot de passe ne sort jamais."""
     l = _ligne(utilisateur)
     if not l:
         return {"connectee": False, "accueil_vu": False, "envoi_possible": False,
-                "raisons": ["Aucune boîte connectée."], "chauffe": chauffe(None)}
+                "raisons": ["Aucune boîte connectée."], "chauffe": chauffe(None),
+                "email_pro": email_pro(utilisateur)}
     connectee = bool(l.get("email") and l.get("mdp_chiffre"))
     if connectee and controler:
         l = _recontroler(l)
@@ -311,4 +339,5 @@ def etat(utilisateur: str, controler: bool = False) -> dict:
         "connectee_le": l["connectee_le"].isoformat() if l.get("connectee_le") else None,
         "accueil_vu": bool(l.get("accueil_vu_le")),
         "chauffe": ch, "envoi_possible": connectee and not raisons, "raisons": raisons,
+        "email_pro": l.get("email") if connectee else email_pro(utilisateur),
     }
