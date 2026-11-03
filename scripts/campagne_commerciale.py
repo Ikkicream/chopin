@@ -479,7 +479,7 @@ def relever_rebonds(utilisateur: str, jours: int = 4) -> dict:
     trouves = set()
     m = imaplib.IMAP4_SSL(bc.IMAP_HOTE, timeout=bc.TIMEOUT_S)
     try:
-        m.login(boite["email"], scb.decrypt_value(boite["mdp_chiffre"]))
+        bc.login_imap(m, boite["email"], scb.decrypt_value(boite["mdp_chiffre"]))
         m.select("INBOX", readonly=True)
         _, ids = m.search(None, f'(SINCE {depuis} FROM "mailer-daemon")')
         for i in (ids[0].split() if ids and ids[0] else []):

@@ -640,7 +640,10 @@ def send_email(to_email: str, subject: str, text: str | None = None, html: str |
     # écriture SMTP, parce que c'est le seul endroit qui connaît la boîte retenue. Le
     # refus est un REPORT : l'appelant passe au contact suivant, qui partira d'une autre
     # adresse — c'est ainsi que la rotation et la cadence se renforcent au lieu de se gêner.
-    ecoule = _secondes_depuis_dernier_envoi(mb["email"])
+    # Sauf une réponse écrite à la main dans Cheffer (unibox lot 2, 03/11) : c'est une
+    # conversation au rythme d'une personne, pas un lot. Bloquer quatre minutes un commercial
+    # qui répond à deux prospects d'affilée ne protège rien.
+    ecoule = None if usage == "reponse" else _secondes_depuis_dernier_envoi(mb["email"])
     if ecoule is not None and ecoule < ECART_MIN_BOITE:
         return {"ok": False, "reporte": True,
                 "error": f"cadence — {mb['email'].split('@')[0]} a écrit il y a "
@@ -756,7 +759,12 @@ def send_email(to_email: str, subject: str, text: str | None = None, html: str |
         with smtplib.SMTP(mb.get("smtp_host", SMTP_HOST), int(mb.get("smtp_port", SMTP_PORT)),
                           timeout=45) as s:
             s.starttls()
-            s.login(mb.get("username", mb["email"]), password)
+            if mb.get("canal") == "gmail":
+                # Boîte d'un commercial : mot de passe d'application OU jeton Google (02/11).
+                import boite_commercial as bc
+                bc.login_smtp(s, mb.get("username", mb["email"]), password)
+            else:
+                s.login(mb.get("username", mb["email"]), password)
             s.send_message(msg)
     except Exception as e:  # noqa: BLE001
         if mb.get("canal") != "gmail":

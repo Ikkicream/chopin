@@ -12,6 +12,10 @@ est vrai ici.
    (des semaines, audit de sécurité annuel payant). Le mot de passe d'application marche
    aujourd'hui : SMTP pour envoyer, IMAP pour lire les réponses. Il est chiffré au repos
    (Fernet, même clé maître que les clés API des sites).
+   **Revu le 02/11** : OAuth en plus, par une application INTERNE au Workspace (dispensée de
+   validation, cf. boite_google.py). Le jeton Google est rangé dans `mdp_chiffre`, préfixé
+   `google:` — tout ce qui teste « boîte connectée » reste vrai ; `login_smtp` et
+   `login_imap` choisissent la bonne authentification. Le mot de passe reste en secours.
 2. **Workspace sur un domaine à nous**, pas de @gmail.com. Sur un Gmail perso, SPF, DKIM et
    DMARC sont ceux de Google : les contrôler ne prouverait rien, et le démarchage depuis un
    compte perso fait suspendre le compte. Une adresse gmail.com est donc refusée.
@@ -88,13 +92,45 @@ def _mdp_propre(mdp: str) -> str:
     return "".join((mdp or "").split())
 
 
+PREFIXE_GOOGLE = "google:"
+
+
+def par_google(secret: str | None) -> bool:
+    return bool(secret and secret.startswith(PREFIXE_GOOGLE))
+
+
+def login_smtp(s: smtplib.SMTP, email: str, secret: str) -> None:
+    """Après `starttls()`. `secret` est le contenu DÉCHIFFRÉ de `mdp_chiffre`."""
+    if par_google(secret):
+        import boite_google as bg
+        chaine = bg.xoauth2(email, secret[len(PREFIXE_GOOGLE):])
+        # En cas de refus, Gmail envoie un défi (le détail en JSON) et attend une réponse vide.
+        s.auth("XOAUTH2", lambda defi=None: "" if defi else chaine)
+    else:
+        s.login(email, _mdp_propre(secret))
+
+
+def login_imap(m: imaplib.IMAP4, email: str, secret: str) -> None:
+    if par_google(secret):
+        import boite_google as bg
+        chaine = bg.xoauth2(email, secret[len(PREFIXE_GOOGLE):])
+        m.authenticate("XOAUTH2", lambda _: chaine.encode())
+    else:
+        m.login(email, _mdp_propre(secret))
+
+
 def tester_smtp(email: str, mdp: str) -> tuple[bool, str]:
     try:
         with smtplib.SMTP(SMTP_HOTE, SMTP_PORT, timeout=TIMEOUT_S) as s:
             s.starttls()
-            s.login(email, _mdp_propre(mdp))
+            login_smtp(s, email, mdp)
         return True, ""
+    except RuntimeError as e:                       # jeton Google révoqué
+        return False, str(e)
     except smtplib.SMTPAuthenticationError:
+        if par_google(mdp):
+            return False, (f"Gmail refuse l'accès de Cheffer à {email}. Reconnecte la boîte avec "
+                           f"le bouton « Connecter avec Google ».")
         # Vécu le 02/11 : plusieurs comptes Google ouverts dans Chrome, et la page Google
         # s'ouvre sur le mauvais. Le mot de passe créé appartient alors à un AUTRE compte.
         return False, (f"Gmail refuse ce mot de passe pour {email}. Soit ce n'est pas le mot "
@@ -110,7 +146,7 @@ def tester_smtp(email: str, mdp: str) -> tuple[bool, str]:
 def tester_imap(email: str, mdp: str) -> tuple[bool, str]:
     try:
         m = imaplib.IMAP4_SSL(IMAP_HOTE, timeout=TIMEOUT_S)
-        m.login(email, _mdp_propre(mdp))
+        login_imap(m, email, mdp)
         m.logout()
         return True, ""
     except Exception as e:  # noqa: BLE001
@@ -219,11 +255,28 @@ def connecter(utilisateur: str, site: str, email: str, mdp: str, nom_affiche: st
         return {"ok": False, "error": "Un mot de passe d'application fait 16 lettres. Copie-le "
                                       "tel que Google l'affiche."}
 
-    smtp_ok, err = tester_smtp(email, mdp)
+    return _enregistrer(utilisateur, site, email, _mdp_propre(mdp), nom_affiche)
+
+
+def connecter_google(utilisateur: str, site: str, email: str, jeton: str, nom_affiche: str = "") -> dict:
+    """Retour du bouton « Connecter avec Google » (boite_google.verifier_retour)."""
+    email = (email or "").strip().lower()
+    if email.split("@")[-1] in DOMAINES_PERSO:
+        return {"ok": False, "error": "Les adresses @gmail.com ne sont pas acceptées : il faut "
+                                      "ta boîte professionnelle Google Workspace."}
+    ancienne = _ligne(utilisateur)
+    # Le nom déjà choisi l'emporte sur celui du compte Google.
+    nom = (ancienne or {}).get("nom_affiche") or nom_affiche
+    return _enregistrer(utilisateur, site, email, PREFIXE_GOOGLE + jeton, nom)
+
+
+def _enregistrer(utilisateur: str, site: str, email: str, secret: str, nom_affiche: str) -> dict:
+    """Teste SMTP (bloquant) et IMAP, contrôle le DNS, puis enregistre le secret chiffré."""
+    smtp_ok, err = tester_smtp(email, secret)
     if not smtp_ok:
         return {"ok": False, "error": err}
-    imap_ok, _ = tester_imap(email, mdp)
-    dns = controler_dns(domaine)
+    imap_ok, _ = tester_imap(email, secret)
+    dns = controler_dns(email.split("@")[-1])
 
     import json
     import site_credentials_backend as scb
@@ -244,13 +297,20 @@ def connecter(utilisateur: str, site: str, email: str, mdp: str, nom_affiche: st
             dns = EXCLUDED.dns, dns_bloquant = EXCLUDED.dns_bloquant,
             controle_le = now(), maj_le = now()
     """, (utilisateur, site, email, (nom_affiche or "").strip()[:80],
-          scb.encrypt_value(_mdp_propre(mdp)), imap_ok, json.dumps(dns), dns["bloquant"],
+          scb.encrypt_value(secret), imap_ok, json.dumps(dns), dns["bloquant"],
           garde_debut))
     return {"ok": True, **etat(utilisateur)}
 
 
 def deconnecter(utilisateur: str) -> dict:
     _assurer_table()
+    l = _ligne(utilisateur)
+    if l and l.get("mdp_chiffre"):
+        import site_credentials_backend as scb
+        secret = scb.decrypt_value(l["mdp_chiffre"])
+        if par_google(secret):
+            import boite_google as bg
+            bg.revoquer(secret[len(PREFIXE_GOOGLE):])
     # On efface le secret, pas l'historique : la date de connexion reste, pour qu'une
     # reconnexion de la même adresse ne fasse pas croire à une boîte neuve.
     _pg()._ecrire("UPDATE boites_commerciales SET mdp_chiffre = NULL, smtp_ok = false, "
@@ -310,12 +370,18 @@ def email_pro(utilisateur: str) -> str:
 
 def etat(utilisateur: str, controler: bool = False) -> dict:
     """Tout ce que l'écran et l'envoi doivent savoir. Le mot de passe ne sort jamais."""
+    import boite_google as bg
+    google_actif = bg.actif()
     l = _ligne(utilisateur)
     if not l:
         return {"connectee": False, "accueil_vu": False, "envoi_possible": False,
                 "raisons": ["Aucune boîte connectée."], "chauffe": chauffe(None),
-                "email_pro": email_pro(utilisateur)}
+                "email_pro": email_pro(utilisateur), "google_actif": google_actif}
     connectee = bool(l.get("email") and l.get("mdp_chiffre"))
+    methode = None
+    if connectee:
+        import site_credentials_backend as scb
+        methode = "google" if par_google(scb.decrypt_value(l["mdp_chiffre"])) else "mot_de_passe"
     if connectee and controler:
         l = _recontroler(l)
     ch = chauffe(l.get("connectee_le") if connectee else None)
@@ -340,4 +406,5 @@ def etat(utilisateur: str, controler: bool = False) -> dict:
         "accueil_vu": bool(l.get("accueil_vu_le")),
         "chauffe": ch, "envoi_possible": connectee and not raisons, "raisons": raisons,
         "email_pro": l.get("email") if connectee else email_pro(utilisateur),
+        "methode": methode, "google_actif": google_actif,
     }

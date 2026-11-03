@@ -66,6 +66,17 @@ CREATE TABLE IF NOT EXISTS unibox_releves (
     ignores     integer,
     retenus     integer
 );
+-- Lot 2 (03/11) : les réponses écrites depuis Cheffer, parties de la boîte du commercial.
+CREATE TABLE IF NOT EXISTS unibox_reponses (
+    id          bigserial PRIMARY KEY,
+    message     bigint NOT NULL REFERENCES unibox_messages (id),
+    utilisateur text NOT NULL,
+    texte       text NOT NULL,
+    rfc_msgid   text,
+    envoye_le   timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS unibox_reponses_message ON unibox_reponses (message);
+ALTER TABLE unibox_reponses ADD COLUMN IF NOT EXISTS html text;   -- mise en forme (03/11)
 """
 
 
@@ -133,7 +144,7 @@ def relever_boite(b: dict, essai: bool = False) -> dict:
     depuis = debut.strftime("%d-%b-%Y")
     try:
         imap = imaplib.IMAP4_SSL(IMAP_HOTE, 993, timeout=30)
-        imap.login(b["email"], bc._mdp_propre(scb.decrypt_value(b["mdp_chiffre"])))
+        bc.login_imap(imap, b["email"], scb.decrypt_value(b["mdp_chiffre"]))
     except Exception as e:  # noqa: BLE001
         res["erreur"] = f"connexion IMAP refusée ({type(e).__name__})"
         return res
@@ -225,8 +236,17 @@ def lister(utilisateur: str, site: str, tous: bool = False) -> dict:
     cles = ("id", "message_id", "utilisateur", "boite", "email", "sujet", "extrait", "genre", "dossier", "campagne_id",
             "campagne", "recu_le", "lu", "prenom", "nom", "societe", "tel")
     messages = [dict(zip(cles, l)) for l in lignes]
+    envoyees: dict[int, list] = {}
+    if messages:
+        for mid, texte, le, html_ in _pg()._q("""
+                SELECT message, texte, envoye_le, html FROM unibox_reponses
+                 WHERE message = ANY(%(ids)s) ORDER BY envoye_le""",
+                {"ids": [m["id"] for m in messages]}):
+            envoyees.setdefault(mid, []).append({"texte": texte, "envoye_le": le.isoformat(),
+                                                 "html": html_ or None})
     for m in messages:
         m["recu_le"] = m["recu_le"].isoformat() if m["recu_le"] else None
+        m["reponses"] = envoyees.get(m["id"], [])
     rel = _pg()._q("SELECT releve_le, erreur, ignores, retenus FROM unibox_releves WHERE utilisateur = %(u)s",
                    {"u": utilisateur})
     boite = _pg()._q("SELECT email FROM boites_commerciales WHERE utilisateur = %(u)s", {"u": utilisateur})
@@ -244,6 +264,112 @@ def marquer_lu(utilisateur: str, ident: int, lu: bool = True, tous: bool = False
     _pg()._ecrire(f"UPDATE unibox_messages SET lu = %(l)s WHERE id = %(i)s {filtre}",
                   {"l": lu, "i": ident, "u": utilisateur})
     return True
+
+
+# Mise en forme de la réponse (03/11, « même pas un éditeur léger pour mettre du gras »).
+# L'éditeur de l'écran produit du HTML ; on n'en garde QUE ces balises, sans aucun
+# attribut sauf le href des liens (http, https, mailto). Pas de bleach sur le serveur :
+# une liste blanche courte, écrite ici, se relit d'un coup d'œil.
+_BALISES = {"b", "strong", "i", "em", "u", "a", "ul", "ol", "li", "br", "p", "div"}
+_VIDES = {"br"}
+
+
+def _html_sur(brut: str) -> str:
+    import html as _h
+    from html.parser import HTMLParser
+
+    class _Filtre(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.out: list[str] = []
+            self.ouvertes: list[str] = []
+            self.cache = 0                      # dans un <script> ou un <style> : on jette
+
+        def handle_starttag(self, tag, attrs):
+            if tag in ("script", "style"):
+                self.cache += 1
+            if tag not in _BALISES:
+                return
+            if tag == "a":
+                href = (dict(attrs).get("href") or "").strip()
+                if not re.match(r"(?i)^(https?://|mailto:)", href):
+                    return
+                self.out.append(f'<a href="{_h.escape(href, quote=True)}">')
+            else:
+                self.out.append(f"<{tag}>")
+            if tag not in _VIDES:
+                self.ouvertes.append(tag)
+
+        def handle_endtag(self, tag):
+            if tag in ("script", "style"):
+                self.cache = max(0, self.cache - 1)
+            if tag in self.ouvertes:
+                while self.ouvertes:
+                    t_ = self.ouvertes.pop()
+                    self.out.append(f"</{t_}>")
+                    if t_ == tag:
+                        break
+
+        def handle_data(self, data):
+            if not self.cache:
+                self.out.append(_h.escape(data))
+
+    f = _Filtre()
+    f.feed(brut or "")
+    f.close()
+    return "".join(f.out) + "".join(f"</{t_}>" for t_ in reversed(f.ouvertes))
+
+
+def repondre(utilisateur: str, ident: int, texte: str, html: str | None = None) -> dict:
+    """Répondre depuis Cheffer (lot 2, 03/11) : part de la boîte du commercial, dans le fil.
+
+    Demandé par Camille quand Sylvie n'a pas pu se connecter à Gmail sur son poste : avec
+    la boîte connectée par Google, elle n'a plus besoin d'ouvrir Gmail du tout. On ne répond
+    QUE depuis sa propre boîte, même un admin : l'expéditeur, c'est la session."""
+    corps_html = _html_sur(html) if html else ""
+    if corps_html and not (texte or "").strip():
+        from sweego_backend import html_to_text
+        texte = html_to_text(corps_html)
+    texte = (texte or "").strip()
+    if not texte:
+        return {"ok": False, "error": "Écris ta réponse avant d'envoyer."}
+    r = _pg()._q("""SELECT email_contact, message_id, sujet, genre, site, boite FROM unibox_messages
+                     WHERE id = %(i)s AND utilisateur = %(u)s""", {"i": ident, "u": utilisateur})
+    if not r:
+        return {"ok": False, "error": "Message introuvable dans ta boîte."}
+    contact, msgid, sujet, genre, site, adresse = r[0]
+    if genre == "opposition":
+        return {"ok": False, "error": "Ce contact a demandé à ne plus être contacté : on ne lui écrit plus."}
+
+    import boite_commercial as bc
+    import maildoso_backend as md
+    import site_credentials_backend as scb
+    b = bc._ligne(utilisateur)
+    if not b or not b.get("mdp_chiffre") or (b.get("email") or "").lower() != (adresse or "").lower():
+        return {"ok": False, "error": "Ta boîte n'est plus connectée : reconnecte-la dans « Ma boîte d'envoi »."}
+    mb = {"email": b["email"], "username": b["email"], "sender_name": b.get("nom_affiche") or utilisateur,
+          "smtp_host": bc.SMTP_HOTE, "smtp_port": bc.SMTP_PORT,
+          "password": scb.decrypt_value(b["mdp_chiffre"]), "canal": "gmail", "utilisateur": utilisateur}
+    sujet = (sujet or "").strip()
+    if not re.match(r"(?i)^(re|tr|fwd?)\s*:", sujet):
+        sujet = f"Re: {sujet}" if sujet else "Re:"
+    # Pas de suivi d'ouverture ni de format campagne : c'est une conversation, et un
+    # identifiant sans six segments n'entre ni dans la fenêtre d'envoi ni dans les 120 jours.
+    page = ('<html><body style="font-family:Arial,sans-serif;font-size:14px;color:#222">'
+            + corps_html + "</body></html>") if corps_html else None
+    res = md.send_email(contact, sujet, text=texte, html=page, site=site, campaign_id=f"reponse-{ident}",
+                        mailbox=mb, in_reply_to=msgid, suivi_ouverture=False, usage="reponse")
+    if not res.get("ok"):
+        if res.get("reporte"):
+            return {"ok": False, "error": res.get("error") or "Envoi reporté : réessaie dans quelques minutes."}
+        return {"ok": False, "error": res.get("error") or "Gmail a refusé l'envoi."}
+    _assurer_tables()
+    _pg()._ecrire("""INSERT INTO unibox_reponses (message, utilisateur, texte, rfc_msgid, html)
+                     VALUES (%(m)s, %(u)s, %(t)s, %(r)s, %(h)s)""",
+                  {"m": ident, "u": utilisateur, "t": texte, "r": res.get("rfc_msgid"),
+                   "h": corps_html or None})
+    marquer_lu(utilisateur, ident, True)
+    return {"ok": True}
 
 
 if __name__ == "__main__":

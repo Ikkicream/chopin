@@ -131,6 +131,8 @@ _AUTH_OPEN_PATHS = {
     "/api/auth/mfa/setup-start", "/api/auth/mfa/setup-confirm",
     # Connexion Google : le contrôle (state, jeton Google, domaine) est fait dans le handler.
     "/api/auth/google/etat", "/api/auth/google/start", "/api/auth/google/callback",
+    # Retour de « Connecter avec Google » (Ma boîte) : state lié à l'utilisateur + cookie.
+    "/api/boite/google/callback",
     # État de maintenance : lu par la page de login AVANT toute authentification. En lecture
     # seule, sans donnée sensible (un booléen et un message d'accueil).
     "/api/maintenance",
@@ -6499,6 +6501,55 @@ async def api_ma_boite_connecter(site: str, request: Request):
         return {"ok": False, "error": str(e)[:200]}
 
 
+@app.post("/api/sites/{site}/ma-boite/google")
+def api_ma_boite_google(site: str, request: Request):
+    """« Connecter avec Google » : renvoie l'URL Google, pose le cookie de state."""
+    from fastapi.responses import JSONResponse
+    bc, user = _boite_qui(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "session requise"})
+    import boite_google as bg
+    if not bg.actif():
+        return JSONResponse(status_code=503, content={"error": "Connexion Google pas encore configurée."})
+    url, state = bg.debut(user, site, bc.email_pro(user))
+    rep = JSONResponse({"url": url})
+    rep.set_cookie(bg.COOKIE, state, max_age=bg.DUREE_STATE_S, httponly=True, secure=True,
+                   samesite="lax", path=bg.CHEMIN_COOKIE)
+    return rep
+
+
+@app.get("/api/boite/google/callback")
+def api_boite_google_callback(request: Request):
+    from fastapi.responses import RedirectResponse
+    from urllib.parse import quote
+    sys.path.insert(0, str(BASE_DIR / "scripts"))
+    import boite_commercial as bc
+    import boite_google as bg
+
+    def retour(site: str, code: str, detail: str = ""):
+        url = f"/site/{quote(site or 'lcr')}/ma-boite?google={code}"
+        if detail:
+            url += "&detail=" + quote(detail[:300])
+        rep = RedirectResponse(url, status_code=302)
+        rep.delete_cookie(bg.COOKIE, path=bg.CHEMIN_COOKIE)
+        return rep
+
+    if request.query_params.get("error"):
+        return retour("lcr", "annule")
+    v = bg.verifier_retour(request.query_params.get("code", ""),
+                           request.query_params.get("state", ""),
+                           request.cookies.get(bg.COOKIE, ""))
+    if v.get("erreur"):
+        return retour(v.get("site", "lcr"), v["erreur"])
+    try:
+        r = bc.connecter_google(v["utilisateur"], v["site"], v["email"], v["jeton"], v["nom"])
+    except Exception as e:  # noqa: BLE001
+        r = {"ok": False, "error": str(e)}
+    if not r.get("ok"):
+        return retour(v["site"], "refus", r.get("error") or "")
+    return retour(v["site"], "ok")
+
+
 @app.post("/api/sites/{site}/ma-boite/deconnecter")
 def api_ma_boite_deconnecter(site: str, request: Request):
     from fastapi.responses import JSONResponse
@@ -6564,6 +6615,20 @@ async def api_mes_reponses_lu(site: str, ident: int, request: Request):
         return JSONResponse(status_code=401, content={"error": "session requise"})
     corps = await request.json() if (await request.body()) else {}
     return {"ok": ub.marquer_lu(user, ident, bool(corps.get("lu", True)), tous=admin)}
+
+
+@app.post("/api/sites/{site}/mes-reponses/{ident}/repondre")
+async def api_mes_reponses_repondre(site: str, ident: int, request: Request):
+    """Répondre depuis Cheffer (unibox lot 2, 03/11) : toujours depuis la boîte de la session."""
+    from fastapi.responses import JSONResponse
+    ub, user, admin = _unibox_qui(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"error": "session requise"})
+    corps = await request.json()
+    try:
+        return ub.repondre(user, ident, corps.get("texte") or "", corps.get("html") or None)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": str(e)[:200]}
 
 
 @app.get("/api/sites/{site}/mes-campagnes")
