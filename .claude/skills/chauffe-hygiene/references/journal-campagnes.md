@@ -4,37 +4,37 @@
 > `../SKILL.md` § 5. « Humaines » = ouverture au moins 60 s après la livraison (règle grossière) ;
 > « Qui ouvre » = classement par IP + logiciel (infra/ouvertures.py), à préférer quand il existe.
 
-## Zylio — Gestion locative — espace zylio — photo du 2026-11-08
+## Zylio — Gestion locative — espace zylio — photo du 2026-11-09
 - Statut **sending** · début 2026-11-02 · expéditeur `hello@news.zylio.email` · objet « Remise en état : le devis qui oubliait les plafonds »
 - Envoyés **430** · livrés 427 (99.3 %) · rebonds durs 0 (0.0 %) · doux 7 · plaintes 0 · désinscrits 1
 - Ouvertures : brutes 148 (34.7 %) · **humaines 60 (14.1 %)** · en moins de 60 s 87 · clics humains 0
-- **Qui ouvre (IP + logiciel)** : humains sûrs **27 (6.3 %)** · Apple Mail 35 (lu ou non : inconnu) · machines 86 · sources : apple · Apple Mail (préchargement) 56, machine · GOOGLE 50, machine · MSFT 35, humain · box ou réseau d’entreprise 29, humain · Outlook bureau 12, machine · cloud 6
+- **Qui ouvre (IP + logiciel)** : humains sûrs **27 (6.3 %)** · Apple Mail 35 (lu ou non : inconnu) · machines 86 · sources : apple · Apple Mail (préchargement) 59, machine · GOOGLE 50, machine · MSFT 35, humain · box ou réseau d’entreprise 29, humain · Outlook bureau 12, machine · cloud 6
 - Humains sûrs par webmail : Autres (B2B…) 11/60 · OVH (pro) 7/73 · Passerelles de sécurité (pro) 7/80 · Orange 1/14 · Google Workspace (pro) 1/64
 - Pro 364 → 15.5 % · perso 66 → 6.2 %
 - Webmails : OVH (pro) 73 → 26.0 % · SFR 1 → 0.0 % · Gmail 47 → 4.3 % · Yahoo / AOL 3 → 0.0 % · Autres (B2B…) 61 → 30.0 % · Orange 15 → 14.3 % · Google Workspace (pro) 64 → 1.6 % · Passerelles de sécurité (pro) 81 → 21.2 %
 - Alertes : 58.8 % des ouvertures en moins de 60 s (antivirus) : le taux brut ment
 
-## Zylio — Agences (profil à qualifier) — espace zylio — photo du 2026-11-08
+## Zylio — Agences (profil à qualifier) — espace zylio — photo du 2026-11-09
 - Statut **sending** · début 2026-11-02 · expéditeur `hello@news.zylio.email` · objet « Moins cher sur le papier, plus cher sur le chantier »
-- Envoyés **856** · livrés 851 (99.4 %) · rebonds durs 0 (0.0 %) · doux 14 · plaintes 0 · désinscrits 0
-- Ouvertures : brutes 256 (30.1 %) · **humaines 98 (11.5 %)** · en moins de 60 s 156 · clics humains 7
-- **Qui ouvre (IP + logiciel)** : humains sûrs **33 (3.9 %)** · Apple Mail 60 (lu ou non : inconnu) · machines 163 · sources : machine · GOOGLE 103, apple · Apple Mail (préchargement) 84, machine · MSFT 47, humain · box ou réseau d’entreprise 29, humain · Outlook bureau 15, machine · cloud 5
+- Envoyés **856** · livrés 851 (99.4 %) · rebonds durs 0 (0.0 %) · doux 15 · plaintes 0 · désinscrits 0
+- Ouvertures : brutes 258 (30.3 %) · **humaines 100 (11.8 %)** · en moins de 60 s 156 · clics humains 7
+- **Qui ouvre (IP + logiciel)** : humains sûrs **33 (3.9 %)** · Apple Mail 62 (lu ou non : inconnu) · machines 163 · sources : machine · GOOGLE 103, apple · Apple Mail (préchargement) 90, machine · MSFT 47, humain · box ou réseau d’entreprise 29, humain · Outlook bureau 15, machine · cloud 5
 - Humains sûrs par webmail : Autres (B2B…) 9/156 · Orange 6/146 · SFR 5/43 · Passerelles de sécurité (pro) 5/88 · OVH (pro) 4/103 · Microsoft 365 (pro) 2/85 · iCloud 1/7 · La Poste 1/6
-- Pro 500 → 12.5 % · perso 356 → 10.2 %
-- Webmails : GMX 1 → 0.0 % · OVH (pro) 103 → 17.5 % · SFR 43 → 18.6 % · Gmail 73 → 0.0 % · Yahoo / AOL 73 → 8.2 % · Autres (B2B…) 157 → 19.9 % · iCloud 8 → 0.0 % · Orange 147 → 14.4 %
-- Alertes : 60.9 % des ouvertures en moins de 60 s (antivirus) : le taux brut ment
+- Pro 500 → 12.9 % · perso 356 → 10.2 %
+- Webmails : GMX 1 → 0.0 % · OVH (pro) 103 → 18.4 % · SFR 43 → 18.6 % · Gmail 73 → 0.0 % · Yahoo / AOL 73 → 8.2 % · Autres (B2B…) 157 → 20.5 % · iCloud 8 → 0.0 % · Orange 147 → 14.4 %
+- Alertes : 60.5 % des ouvertures en moins de 60 s (antivirus) : le taux brut ment
 
-## Zylio — Syndics de copropriété — espace zylio — photo du 2026-11-08
+## Zylio — Syndics de copropriété — espace zylio — photo du 2026-11-09
 - Statut **sending** · début 2026-11-02 · expéditeur `hello@news.zylio.email` · objet « Ravalement : l'échafaudage oublié »
 - Envoyés **527** · livrés 525 (99.6 %) · rebonds durs 0 (0.0 %) · doux 10 · plaintes 0 · désinscrits 0
 - Ouvertures : brutes 142 (27.0 %) · **humaines 54 (10.3 %)** · en moins de 60 s 85 · clics humains 2
-- **Qui ouvre (IP + logiciel)** : humains sûrs **25 (4.8 %)** · Apple Mail 27 (lu ou non : inconnu) · machines 90 · sources : machine · GOOGLE 47, apple · Apple Mail (préchargement) 44, machine · MSFT 31, humain · box ou réseau d’entreprise 15, humain · Outlook bureau 12, machine · cloud 8
+- **Qui ouvre (IP + logiciel)** : humains sûrs **25 (4.8 %)** · Apple Mail 27 (lu ou non : inconnu) · machines 90 · sources : machine · GOOGLE 47, apple · Apple Mail (préchargement) 46, machine · MSFT 31, humain · box ou réseau d’entreprise 15, humain · Outlook bureau 12, machine · cloud 8
 - Humains sûrs par webmail : OVH (pro) 11/74 · Passerelles de sécurité (pro) 7/151 · Autres (B2B…) 6/122 · Microsoft 365 (pro) 1/85
 - Pro 499 → 10.9 % · perso 28 → 0.0 %
 - Webmails : OVH (pro) 74 → 25.7 % · SFR 1 → 0.0 % · Gmail 16 → 0.0 % · Yahoo / AOL 1 → 0.0 % · Autres (B2B…) 122 → 15.6 % · Orange 9 → 0.0 % · Outlook / Hotmail 1 → 0.0 % · Google Workspace (pro) 66 → 0.0 %
 - Alertes : 59.9 % des ouvertures en moins de 60 s (antivirus) : le taux brut ment
 
-## PIRAINO — espace interne — photo du 2026-11-08
+## PIRAINO — espace interne — photo du 2026-11-09
 - Statut **completed** · début 2026-10-15 · expéditeur `info@news.leclientroi.email` · objet « Visitez une maison PIRAINO SIGNATURE »
 - Envoyés **1659** · livrés 1647 (99.3 %) · rebonds durs 0 (0.0 %) · doux 0 · plaintes 2 · désinscrits 9
 - Ouvertures : brutes 527 (32.0 %) · **humaines 522 (31.7 %)** · en moins de 60 s 2 · clics humains 12
@@ -42,17 +42,17 @@
 - Webmails : GMX 2 → 0.0 % · SFR 33 → 6.1 % · Gmail 553 → 87.1 % · Yahoo / AOL 239 → 0.0 % · Autres (B2B…) 5 → 20.0 % · iCloud 19 → 0.0 % · Orange 133 → 22.7 % · La Poste 34 → 11.8 %
 - Alertes : aucune
 
-## Kick off Zylio — espace zylio — photo du 2026-11-08
+## Kick off Zylio — espace zylio — photo du 2026-11-09
 - Statut **cancelled** · début 2026-10-13 · expéditeur `hello@news.zylio.email` · objet « Comparatif de devis avant AG »
 - Envoyés **2932** · livrés 2911 (99.3 %) · rebonds durs 0 (0.0 %) · doux 68 · plaintes 0 · désinscrits 0
-- Ouvertures : brutes 695 (23.9 %) · **humaines 320 (11.0 %)** · en moins de 60 s 362 · clics humains 37
-- **Qui ouvre (IP + logiciel)** : humains sûrs **150 (5.2 %)** · Apple Mail 171 (lu ou non : inconnu) · machines 374 · sources : apple · Apple Mail (préchargement) 288, machine · MSFT 196, machine · GOOGLE 153, humain · box ou réseau d’entreprise 148, humain · Outlook bureau 80, machine · cloud 33
+- Ouvertures : brutes 697 (23.9 %) · **humaines 322 (11.1 %)** · en moins de 60 s 362 · clics humains 37
+- **Qui ouvre (IP + logiciel)** : humains sûrs **150 (5.2 %)** · Apple Mail 173 (lu ou non : inconnu) · machines 374 · sources : apple · Apple Mail (préchargement) 294, machine · MSFT 196, machine · GOOGLE 153, humain · box ou réseau d’entreprise 148, humain · Outlook bureau 80, machine · cloud 33
 - Humains sûrs par webmail : Orange 38/298 · Autres (B2B…) 34/372 · OVH (pro) 30/273 · Passerelles de sécurité (pro) 30/636 · Microsoft 365 (pro) 8/375 · Gmail 3/556 · SFR 2/45 · La Poste 2/7 · Google Workspace (pro) 2/260 · iCloud 1/7
-- Pro 1927 → 12.0 % · perso 1005 → 9.1 %
+- Pro 1927 → 12.1 % · perso 1005 → 9.1 %
 - Webmails : GMX 1 → 0.0 % · OVH (pro) 273 → 25.6 % · SFR 45 → 15.6 % · Gmail 557 → 0.7 % · Yahoo / AOL 80 → 6.7 % · Autres (B2B…) 380 → 22.8 % · iCloud 8 → 28.6 % · Orange 301 → 23.5 %
-- Alertes : 52.1 % des ouvertures en moins de 60 s (antivirus) : le taux brut ment
+- Alertes : 51.9 % des ouvertures en moins de 60 s (antivirus) : le taux brut ment
 
-## Omoda Janecoo 7 Valenciennes — espace interne — photo du 2026-11-08
+## Omoda Janecoo 7 Valenciennes — espace interne — photo du 2026-11-09
 - Statut **cancelled** · début 2026-09-27 · expéditeur `—` · objet « JAECOO 7 en stock à Valenciennes dès 349 €/mois »
 - Envoyés **1860** · livrés 1855 (99.7 %) · rebonds durs 0 (0.0 %) · doux 0 · plaintes 2 · désinscrits 9
 - Ouvertures : brutes 87 (4.7 %) · **humaines 70 (3.8 %)** · en moins de 60 s 2 · clics humains 10
@@ -60,7 +60,7 @@
 - Webmails : GMX 2 → 0.0 % · SFR 66 → 6.1 % · Gmail 644 → 0.3 % · Yahoo / AOL 10 → 0.0 % · Autres (B2B…) 4 → 0.0 % · iCloud 29 → 0.0 % · Orange 216 → 26.4 % · La Poste 64 → 6.2 %
 - Alertes : aucune
 
-## Test unitaire 3 — 100 adresses — espace interne — photo du 2026-11-08
+## Test unitaire 3 — 100 adresses — espace interne — photo du 2026-11-09
 - Statut **completed** · début 2026-09-26 · expéditeur `—` · objet « JAECOO 7 en stock à Valenciennes dès 349 €/mois »
 - Envoyés **100** · livrés 98 (98.0 %) · rebonds durs 0 (0.0 %) · doux 0 · plaintes 0 · désinscrits 0
 - Ouvertures : brutes 3 (3.1 %) · **humaines 2 (2.0 %)** · en moins de 60 s 0 · clics humains 0
@@ -68,7 +68,7 @@
 - Webmails : SFR 8 → 0.0 % · Gmail 30 → 0.0 % · Yahoo / AOL 11 → 0.0 % · Orange 8 → 25.0 % · La Poste 4 → 0.0 % · Outlook / Hotmail 39 → 0.0 %
 - Alertes : aucune
 
-## Test unitaire 4 — 200 adresses — espace interne — photo du 2026-11-08
+## Test unitaire 4 — 200 adresses — espace interne — photo du 2026-11-09
 - Statut **completed** · début 2026-09-26 · expéditeur `—` · objet « JAECOO 7 en stock à Valenciennes dès 349 €/mois »
 - Envoyés **198** · livrés 196 (99.0 %) · rebonds durs 0 (0.0 %) · doux 0 · plaintes 0 · désinscrits 2
 - Ouvertures : brutes 12 (6.1 %) · **humaines 11 (5.6 %)** · en moins de 60 s 0 · clics humains 0
@@ -76,7 +76,7 @@
 - Webmails : SFR 5 → 20.0 % · Gmail 63 → 0.0 % · Yahoo / AOL 27 → 0.0 % · Autres (B2B…) 1 → 0.0 % · iCloud 2 → 0.0 % · Orange 28 → 25.0 % · La Poste 6 → 33.3 % · Outlook / Hotmail 65 → 1.5 %
 - Alertes : désinscriptions 1.0 % > 1 %
 
-## Test unitaire 2 — 10 adresses — espace interne — photo du 2026-11-08
+## Test unitaire 2 — 10 adresses — espace interne — photo du 2026-11-09
 - Statut **completed** · début 2026-09-26 · expéditeur `—` · objet « JAECOO 7 en stock à Valenciennes dès 349 €/mois »
 - Envoyés **10** · livrés 10 (100.0 %) · rebonds durs 0 (0.0 %) · doux 0 · plaintes 0 · désinscrits 0
 - Ouvertures : brutes 0 (0.0 %) · **humaines 0 (0.0 %)** · en moins de 60 s 0 · clics humains 0
@@ -84,7 +84,7 @@
 - Webmails : Gmail 4 → 0.0 % · Yahoo / AOL 1 → 0.0 % · Outlook / Hotmail 5 → 0.0 %
 - Alertes : aucune
 
-## Omoda Janecoo 7 Valenciennes (test Camille) — espace interne — photo du 2026-11-08
+## Omoda Janecoo 7 Valenciennes (test Camille) — espace interne — photo du 2026-11-09
 - Statut **completed** · début 2026-09-26 · expéditeur `—` · objet « JAECOO 7 en stock à Valenciennes dès 349 €/mois »
 - Envoyés **1** · livrés 1 (100.0 %) · rebonds durs 0 (0.0 %) · doux 0 · plaintes 0 · désinscrits 0
 - Ouvertures : brutes 1 (100.0 %) · **humaines 0 (0.0 %)** · en moins de 60 s 1 · clics humains 0
@@ -92,7 +92,7 @@
 - Webmails : Gmail 1 → 0.0 %
 - Alertes : aucune
 
-## Test unitaire 1 — 1 adresse — espace interne — photo du 2026-11-08
+## Test unitaire 1 — 1 adresse — espace interne — photo du 2026-11-09
 - Statut **completed** · début 2026-09-26 · expéditeur `—` · objet « JAECOO 7 en stock à Valenciennes dès 349 €/mois »
 - Envoyés **1** · livrés 1 (100.0 %) · rebonds durs 0 (0.0 %) · doux 0 · plaintes 0 · désinscrits 0
 - Ouvertures : brutes 0 (0.0 %) · **humaines 0 (0.0 %)** · en moins de 60 s 0 · clics humains 0
@@ -100,7 +100,7 @@
 - Webmails : Yahoo / AOL 1 → 0.0 %
 - Alertes : aucune
 
-## Test Mass Email — envoi réel — espace interne — photo du 2026-11-08
+## Test Mass Email — envoi réel — espace interne — photo du 2026-11-09
 - Statut **completed** · début 2026-09-25 · expéditeur `—` · objet « mass email »
 - Envoyés **1** · livrés 1 (100.0 %) · rebonds durs 0 (0.0 %) · doux 0 · plaintes 0 · désinscrits 0
 - Ouvertures : brutes 1 (100.0 %) · **humaines 0 (0.0 %)** · en moins de 60 s 1 · clics humains 0
