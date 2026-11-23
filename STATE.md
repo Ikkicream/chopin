@@ -6,6 +6,95 @@
 > **Reste à faire : voir `RESTE-A-FAIRE.md`** (plan par lots + anomalies ouvertes,
 > tenu à jour depuis le 2026-08-20).
 
+## 🛠️ 2026-11-23 — Audit serveur : sauvegarde PostgreSQL, ports, certificats, battement, rebonds
+
+**1. PostgreSQL enfin sauvegardé.** Avant : RIEN (backup.sh = DuckDB + code ; GitHub = code).
+- `scripts/sauvegarde_pg.sh` → copie root `/usr/local/sbin/cheffer-sauvegarde-pg` (root ne
+  doit pas exécuter un fichier modifiable par autoblog : après toute modification,
+  `install -o root -g root -m 755 scripts/sauvegarde_pg.sh /usr/local/sbin/cheffer-sauvegarde-pg`).
+- Cron `/etc/cron.d/cheffer-sauvegarde-pg`, 01:30 UTC. `pg_dump -Fc` (~50 Mo, 5 s) relu par
+  `pg_restore -l` + rôles (`pg_dumpall --globals-only`). 7 quotidiennes + 4 hebdo (dimanche)
+  dans `/var/backups/cheffer-pg` (root, 700).
+- Journal `/var/log/cheffer-sauvegarde-pg.log`, surveillé : tâche « sauvegarde PostgreSQL »
+  dans `etat_technique._TACHES` + `alertes.AGE_MAX_H` (26 h). Un échec finit par
+  `SauvegardePgError: …` → alerte Telegram.
+  ⚠️ **Alertes Telegram muettes** (constat 23/11) : `TELEGRAM_BOT_TOKEN` et
+  `CHEFFER_TELEGRAM_BOT` répondent 401 Unauthorized → `alertes.py` n'envoie plus rien.
+  Il faut un nouveau jeton (BotFather), à poser par Camille dans `.env`.
+- **Restauration éprouvée le 23/11** dans une base jetable (`cheffer_restaure_test`,
+  supprimée) : 137 tables, 402 contraintes, 273 index identiques ; seules 4 tables d'événements
+  avaient 1-2 lignes de plus en production (écrites pendant le test).
+- **⏳ Copie HORS serveur : pas encore active.** Le script la fait dès que
+  `/etc/cheffer-sauvegarde-pg.conf` existe (DISTANT, CLE, PORT=23 → rsync miroir + contrôle de
+  taille). En attente : Camille doit confirmer la destination (Storage Box Hetzner u474412 ?
+  quel sous-compte ?) — données personnelles.
+
+**2. Ports internes fermés.** 3100 (genesis-ui), 4321 (blog), 5055 (webhook Arvow) répondaient
+sur internet. Chaîne `PORTS_INTERNES` (v4 + v6) : `lo` accepté, le reste jeté. Ajoutée en
+direct ET dans `/etc/iptables/rules.v4|v6` (rechargés au démarrage par
+`cf-verrou-origine.service` ; copies `*.avant-2026-11-23`). Vérifié depuis le VPS bigmatch :
+22 ouvert, 3100/4321/5055 fermés, 443 réservé à Cloudflare. ⚠️ Le réseau du Mac de Camille
+répond « ouvert » à n'importe quel port : NE PAS tester les ports depuis le Mac.
+- Webhook 5055 (`/home/autoblog/webhook/webhook.py`, pm2 ROOT `lcr-webhook`) : un seul appel
+  réel depuis sa création (test local du 02/04), aucune route nginx, aucun article Arvow →
+  mort. **À arrêter** (`pm2 stop lcr-webhook && pm2 save`, en root) : refusé dans la session
+  du 23/11 faute d'accord, le pare-feu le rend inaccessible en attendant.
+
+**3. Certificats expirés — cause.** `certbot.service` échouait chaque nuit sur 3 sites MORTS :
+- `paperclip.mkdgroupe.dev` / `twenty.mkdgroupe.dev` : DNS Namecheap pointant en direct sur
+  l'IP (pas Cloudflare) → le verrou CF_LOCK jette Let's Encrypt (« Timeout during connect »),
+  comme tout le monde. paperclip proxifie vers 3100 (= l'UI Cheffer !) et son process pm2
+  root `npx paperclipai run` boucle en échec (**690 000 redémarrages**, erreur `.npmrc`).
+  twenty n'a même plus de site nginx actif.
+- `blog.leclientroi.com` : Cloudflare redirige tout vers `https://leclientroi.com/blog/`,
+  servi AILLEURS (Caddy/Express). Le site nginx + le node 4321 (pm2 root `emdashcms`) ne
+  reçoivent plus rien.
+- `mail.cheffer.email` (échéance 25/12) : essai à blanc OK via Cloudflare → le renouvellement
+  réel passera. `api.cheffer.email` non touché.
+- **En attente de l'accord de Camille** : retirer les 3 sites (certbot delete, désactiver les
+  vhosts nginx, arrêter pm2 `paperclip` et `emdashcms`).
+
+**4. Fausse alerte HetrixTools nocturne — corrigée (déploiement ce soir).** `worker.py` : fil
+`battement` qui bat toutes les 60 s UNIQUEMENT pendant une tâche longue déclarée
+(`with _tache_longue("risque_adresses")`, idem `apprentissage` et `bilan_campagnes`), au plus
+1 h : une boucle vraiment bloquée fait toujours sonner. Testé (pas de battement au repos,
+arrêt après max_s, toujours dans le schéma `mass_mailing`). **Pas encore chargé** :
+redémarrage interdit 07-21 h UTC. Programmé : `at` n°7 (autoblog) 23/11 21:15 UTC →
+`scripts/redemarrer_worker_si_libre.sh` (refuse 07-21 h, attend jusqu'à 2 h qu'aucun job ne
+soit `running`, vérifie nouveau PID + battement + /sante 200 ; journal
+`logs/redemarrage_worker.log`). `at` n°8 24/11 01:55 UTC → relevé de `/sante/worker` toutes
+les 30 s pendant 50 min dans `logs/verif_battement_2026-11-24.log` (ligne BILAN à la fin).
+**À vérifier le 24/11 au matin** : les deux journaux.
+Ce redémarrage charge AUSSI le changement de `jobs/routage.py` validé par Camille (autre
+session, 23/11) : colonne `routage_campagnes.part_max_domaine` (NULL = 10 %), 0,35 pour la
+campagne A. Ne pas l'annuler ; ancien fichier :
+`/home/autoblog/campagnes/hall_u_need/routage.py.avant-plafond-domaine`.
+
+**5. Rebonds Maildoso.** `reponses_imap.py` ne gardait que les messages venant d'un
+destinataire connu : un avis de non-remise (MAILER-DAEMON) était donc jeté, toujours.
+Nouveau `scripts/avis_non_remise.py` (lecture RFC 3464 + repli texte, retards ignorés) ;
+`reponses_imap.py` enregistre un `bounce` (`meta.source = maildoso_dsn`) par destinataire
+connu en échec, clé `Message-ID|adresse`, et met en liste noire globale les 5.x.x.
+`campaign_recipients.bounced_at` suit tout seul (reconstruit chaque heure depuis
+`email_events`). Tests : `tests/test_avis_non_remise.py`. Essai à blanc sur les 8 boîtes OK.
+**Constat** : en TOUT, les boîtes Maildoso n'ont reçu qu'UN avis de non-remise (04/11, adresse
+interne leclient-roi.com) pour ~3 500 envois — le circuit marche (cet avis est bien arrivé),
+donc le « 0 rebond » est très probablement réel (adresses validées Mailnjoy). Aucun rebond
+perdu à rattraper.
+
+**6. `public.mailboxes.sent_today` — NON modifié (expliqué).** Cette colonne n'est écrite par
+AUCUN programme : copie figée de la migration d'août (`last_reset` = 19/08). Le compteur
+incrémenté vit dans `god_mode.duckdb` (GODMODE_PG inactif) et perd des incréments sous verrou
+(105 fois dans le journal du dispatch). Aucune décision d'envoi ne le lit : quota et cadence
+viennent du journal `email_events` (`expediteur.boites`), qui est juste (17-18 aujourd'hui).
+Le corriger voulait dire écrire dans `public.mailboxes` (interdit pendant les campagnes) ou
+toucher au chemin d'envoi en pleine campagne : reporté. Piste : retirer `_increment_sent` et
+faire lire le journal aux replis de `maildoso_backend`.
+
+**Constaté en passant (non traité)** : `blog/articles` se remplit de fichiers
+`*.rewritten.rewritten…` (131, une réécriture en boucle chaque nuit vers 04:00) ;
+taux d'ouverture Maildoso 90 % (robots probables).
+
 ## 🧹 2026-08-21 — Tableau de bord allégé + tableau des campagnes lisible (demandes Camille)
 
 **Tableau de bord** : rafraîchissement auto passé de 10 min à **une heure** (rien n'y bouge
@@ -415,7 +504,7 @@ boucle de polling, code mort).
 `/onboarding` : CONSERVÉ (lien entrant « Ajouter un site » vérifié, pas mort).
 
 ## Dernière mise à jour
-2026-08-21 (Basile audité · liste noire des adresses de rôle · page Statistiques)
+2026-11-23 (audit serveur : sauvegarde PostgreSQL, ports, certificats, battement worker, rebonds Maildoso)
 
 ## 📊 2026-08-21 — Page Statistiques + comportement des destinataires
 

@@ -201,6 +201,9 @@ _TACHES = {
     # tous les jours. Un indicateur faux est pire que pas d'indicateur — il use la confiance.
     "dispatch campagnes": "memory/shared/campaign-dispatch.log",
     "sauvegarde": "backups/backup.log",
+    # PostgreSQL n était sauvegardé nulle part avant le 2026-11-23 (audit serveur). Cron root
+    # /etc/cron.d/cheffer-sauvegarde-pg, d où le chemin absolu hors du dépôt.
+    "sauvegarde PostgreSQL": "/var/log/cheffer-sauvegarde-pg.log",
     # Ajoutées le 2026-08-23 avec les tâches correspondantes. Une tâche planifiée non
     # surveillée est une panne qui dure jusqu'à ce que quelqu'un la remarque : le
     # 2026-08-20, `pg_reconcile` s'est tu 74 heures parce qu'un fichier de log

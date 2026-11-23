@@ -54,6 +54,7 @@ AGE_MAX_H = {
     "réconciliation PostgreSQL": 26,
     "dispatch campagnes": 26,
     "sauvegarde": 26,
+    "sauvegarde PostgreSQL": 26,
     "rattrapage du pool": 26,
     "miroir enrichissement": 26,
     "délivrabilité": 26,

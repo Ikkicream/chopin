@@ -17,8 +17,10 @@ import os
 import signal
 import socket
 import sys
+import threading
 import time
 import traceback
+from contextlib import contextmanager
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
@@ -48,6 +50,38 @@ def _battement(etat: str, job: dict | None = None) -> None:
                                                    "type": job and job.get("job_type")})})
     except Exception as e:  # noqa: BLE001 — la base peut hoqueter, le worker continue
         _log(f"battement impossible : {e}")
+
+
+# ── Battement pendant les agents longs (audit du 2026-11-23) ─────────────────────────
+# La boucle ne bat qu'ENTRE deux étapes. Le réapprentissage nocturne du modèle « risque
+# adresses » (3 h Paris) la bloque 8 à 20 min : `/sante/worker` répondait 503 pendant
+# une dizaine de minutes et HetrixTools sonnait chaque nuit pour un worker en pleine forme.
+# Un fil annexe bat donc toutes les 60 s, mais SEULEMENT pendant une tâche longue déclarée
+# avec `_tache_longue(...)`, et au plus `max_s` secondes : une boucle réellement bloquée
+# (ou un agent qui ne rend plus la main) doit continuer à faire sonner l'alerte.
+_TACHE_LONGUE: dict | None = None
+BATTEMENT_ANNEXE_S = 60
+
+
+@contextmanager
+def _tache_longue(nom: str, max_s: int = 3600):
+    global _TACHE_LONGUE
+    _TACHE_LONGUE = {"nom": nom, "debut": time.time(), "max_s": max_s}
+    _battement("agent", {"id": None, "job_type": nom})
+    try:
+        yield
+    finally:
+        _TACHE_LONGUE = None
+
+
+def _fil_battement() -> None:
+    # Fil neuf = contexte neuf : on pose explicitement l'espace interne, où vit `workers`.
+    with pg.espace(pg.SCHEMA):
+        while not _arret:
+            t = _TACHE_LONGUE
+            if t and time.time() - t["debut"] < t["max_s"]:
+                _battement("agent", {"id": None, "job_type": t["nom"]})
+            time.sleep(BATTEMENT_ANNEXE_S)
 
 
 def _liberer_jobs_de_workers_morts() -> int:
@@ -148,6 +182,7 @@ def boucle() -> None:
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     _log(f"worker démarré ({IDENTITE}), types : {', '.join(EXECUTEURS)}")
+    threading.Thread(target=_fil_battement, name="battement", daemon=True).start()
     try:
         n = _liberer_jobs_de_workers_morts()
         if n:
@@ -211,7 +246,8 @@ def boucle() -> None:
             # Paris), hors de la fenêtre d'envoi : l'apprentissage relit des mois de logs et bloque la boucle
             # quelques minutes (revue du 30/09).
             try:
-                r = risque_adresses.apprendre()
+                with _tache_longue("risque_adresses"):
+                    r = risque_adresses.apprendre()
                 _log(f"risque adresses : modèle réappris ({r['n']} adresses, AUC {r['auc']})")
             except Exception as e:  # noqa: BLE001
                 _log(f"risque adresses non réappris : {e}")
@@ -220,7 +256,8 @@ def boucle() -> None:
             # Agent d'apprentissage du message (jobs/apprentissage.py) : 13/10/2026 → 13/01/2027,
             # rapproche l'analyse de chaque message de ses résultats réels, ajuste la note.
             try:
-                r = apprentissage.tourner()
+                with _tache_longue("apprentissage"):
+                    r = apprentissage.tourner()
                 _log(f"apprentissage message : {r.get('resume') or r.get('raison')}")
             except Exception as e:  # noqa: BLE001
                 _log(f"apprentissage message en erreur : {e}")
@@ -229,7 +266,8 @@ def boucle() -> None:
             # Bilan de chaque campagne pour le carnet de chauffe et d'hygiène (jobs/bilan_campagnes.py, 20/10/2026) :
             # photo du jour en base + journal relu par Claude à chaque session.
             try:
-                r = bilan_campagnes.tourner()
+                with _tache_longue("bilan_campagnes"):
+                    r = bilan_campagnes.tourner()
                 _log(f"bilan campagnes : {r['campagnes']} campagne(s), journal réécrit")
             except Exception as e:  # noqa: BLE001
                 _log(f"bilan campagnes en erreur : {e}")

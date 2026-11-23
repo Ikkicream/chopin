@@ -68,6 +68,9 @@ CREATE TABLE IF NOT EXISTS routage_campagnes (
 );
 ALTER TABLE routage_campagnes ADD COLUMN IF NOT EXISTS groupes_exclus JSONB NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE routage_campagnes ADD COLUMN IF NOT EXISTS domaines_exclus JSONB NOT NULL DEFAULT '{}'::jsonb;
+-- Part max d'un domaine par vague, propre à la campagne (NULL = PART_MAX_DOMAINE). 23/11/2026, Camille :
+-- Hall U Need (gmail.com = 53 pour cent de la liste) plafonné à ~32 mails par vague avec la règle des 10 pour cent.
+ALTER TABLE routage_campagnes ADD COLUMN IF NOT EXISTS part_max_domaine NUMERIC;
 CREATE TABLE IF NOT EXISTS routage_vagues (
     id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     campaign_id     UUID        NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
@@ -215,9 +218,10 @@ def planifier(restants: dict[str, int], taux: dict[str, float], capacites: dict[
     return plan
 
 
-def plafond_domaine(total: int) -> int:
-    """Fonction PURE : nombre maximum de mails d'une vague vers un même domaine destinataire."""
-    return max(1, int(total * PART_MAX_DOMAINE))
+def plafond_domaine(total: int, part: float | None = None) -> int:
+    """Fonction PURE : nombre maximum de mails d'une vague vers un même domaine destinataire.
+    part : part max propre à la campagne (routage_campagnes.part_max_domaine), sinon PART_MAX_DOMAINE."""
+    return max(1, int(total * (PART_MAX_DOMAINE if part is None else part)))
 
 
 def plafonds_equilibre(restants: dict[str, int], total: int) -> dict[str, int]:
@@ -243,20 +247,21 @@ def domaines_a_bloquer(stats: dict[str, dict], deja: dict[str, str]) -> dict[str
 
 
 def choisir(candidats: dict[str, list[tuple[int, str]]], volumes: dict[str, int], maxima: dict[str, int],
-            ordre: list[str], plafonds: dict[str, int] | None = None, bloques: set[str] | None = None) -> dict[str, list[int]]:
+            ordre: list[str], plafonds: dict[str, int] | None = None, bloques: set[str] | None = None,
+            part: float | None = None) -> dict[str, list[int]]:
     """Le plafond de 10 % se calcule sur la vague RÉELLE (22/10/2026 : vague 40 prévue à ~125,
     partie à 75 → wanadoo.fr à 16 %). On resserre jusqu'à ce que la vague tienne la règle."""
     total = sum(volumes.values())
     for _ in range(4):
-        pris = _choisir(candidats, volumes, maxima, ordre, plafonds, bloques, total)
+        pris = _choisir(candidats, volumes, maxima, ordre, plafonds, bloques, total, part)
         n = sum(len(v) for v in pris.values())
-        if n >= total or plafond_domaine(n) >= plafond_domaine(total):
+        if n >= total or plafond_domaine(n, part) >= plafond_domaine(total, part):
             return pris
         total = n
     return pris
 
 
-def _choisir(candidats, volumes, maxima, ordre, plafonds, bloques, total) -> dict[str, list[int]]:
+def _choisir(candidats, volumes, maxima, ordre, plafonds, bloques, total, part=None) -> dict[str, list[int]]:
     """Fonction PURE : destinataires d'une vague, aucun domaine au-delà de PART_MAX_DOMAINE.
     candidats : {groupe: [(id, domaine)]} dans l'ordre de préférence ; volumes : ce que le plan donne
     à chaque messagerie ; maxima : ce que sa capacité permet (avant warm-up) ; ordre : priorité.
@@ -265,7 +270,7 @@ def _choisir(candidats, volumes, maxima, ordre, plafonds, bloques, total) -> dic
     bloques : domaines qui ne reçoivent plus rien (plainte, rebonds)."""
     plafonds = plafonds or {}
     bloques = bloques or set()
-    cap = plafond_domaine(total)
+    cap = plafond_domaine(total, part)
     par_dom: dict[str, int] = {}
     pris: dict[str, list[int]] = {g: [] for g in ordre}
     vus: set[int] = set()
@@ -583,9 +588,10 @@ def vague(campaign_id: str) -> dict:
     # Aucun domaine destinataire au-delà de 10 % de la vague (21/10/2026).
     total = sum(p["volume"] for p in plan)
     plafonds = plafonds_equilibre({g: n for g, n in restants.items() if g not in exclus}, total)
+    part_dom = float(rc["part_max_domaine"]) if rc.get("part_max_domaine") is not None else None
     selection = choisir(candidats, {p["groupe"]: p["volume"] for p in plan}, maxima, [p["groupe"] for p in plan],
-                        plafonds, set(dom_exclus))
-    cap_dom = plafond_domaine(total)
+                        plafonds, set(dom_exclus), part_dom)
+    cap_dom = plafond_domaine(total, part_dom)
     for p in plan:
         pris = selection.get(p["groupe"], [])
         for i in pris:

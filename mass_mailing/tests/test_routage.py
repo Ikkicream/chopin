@@ -70,6 +70,16 @@ class PlafondDomaine(unittest.TestCase):
         self.assertEqual(plafond_domaine(88), 8)
         self.assertEqual(plafond_domaine(5), 1)
 
+    def test_part_propre_a_la_campagne(self):
+        # 23/11/2026 : routage_campagnes.part_max_domaine (Hall U Need, gmail.com = 53 % de la liste).
+        self.assertEqual(plafond_domaine(88, 0.35), 30)
+        self.assertEqual(plafond_domaine(88, None), 8)
+        cand = {"gmail": [(i, "gmail.com") for i in range(100)],
+                "autres": [(1000 + i, f"agence{i}.fr") for i in range(200)]}
+        pris = choisir(cand, {"gmail": 88, "autres": 0}, {"gmail": 100, "autres": 100}, ["gmail", "autres"], part=0.35)
+        self.assertEqual(len(pris["gmail"]), 30)
+        self.assertEqual(len(pris["gmail"]) + len(pris["autres"]), 88)
+
     def test_gmail_un_seul_domaine_borne_le_reste_va_aux_autres(self):
         cand = {"gmail": [(i, "gmail.com") for i in range(100)],
                 "autres": [(1000 + i, f"agence{i}.fr") for i in range(200)]}
