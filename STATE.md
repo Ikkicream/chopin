@@ -6,6 +6,33 @@
 > **Reste à faire : voir `RESTE-A-FAIRE.md`** (plan par lots + anomalies ouvertes,
 > tenu à jour depuis le 2026-08-20).
 
+## 🔁 2026-11-24 — Rejeux Sweego : un rebond compté ~22 fois dans `smtp_reponses`
+
+**Cause.** Sweego renvoie le même `hard_bounce` / `soft_bounce` toutes les ~15 min pendant des
+heures, avec un NOUVEL `event_id` (même `swg_uid`) et un `details` SANS l'IP d'envoi. L'ingestion
+dédoublonnait sur `event_id` seulement → 23/11 : 3 rebonds Yahoo/AOL = 66 lignes, 1 boîte pleine
+Microsoft = 17 lignes (même horodatage), rangées sous l'IP « inconnue » → deux **files fantômes**
+`inconnue|news.leclientroi.email|market|yahoo` (« 100 % de rebonds », 50 → 35/h) et `…|microsoft`.
+Déjà vu avant (sept./oct. : 42, 21, 21 lignes pour 2, 1, 1 messages).
+**Rectification** : la baisse de la VRAIE file Yahoo (`185.255.28.17`, 15 → 10,5/h, « 6,9 % »)
+n'est PAS due aux doublons : 2 adresses aol.com réellement mortes sur 29 messages (seuil 2 %).
+
+**Corrigé (`jobs/capacite.py`)** — `CLE_MESSAGE` : un rebond définitif par (adresse, campagne),
+un différé par (adresse, campagne, horodatage) (un rejeu garde l'horodatage, un vrai nouvel essai
+non). Ingestion : `_deja_vu` saute le rejeu, `_ip_connue` rend son IP à un premier événement qui
+n'en a pas. `_metriques` et `tableau()` comptent un par message (neutralise aussi les doublons
+déjà en base). Vérifié en lecture : seules les 2 files fantômes changent (63 → 3, 17 → 1), toutes
+les vraies files gardent les mêmes chiffres. Tests `tests/test_capacite_rejeux.py` (4) + capacite,
+resend, routage : 41/41. Ancien fichier : `/home/autoblog/campagnes/hall_u_need/capacite.py.avant-rejeux-2026-11-24`.
+**PAS encore chargé dans le worker** : le `at` n°9 de 03:00 UTC a échoué sans rien faire (atd, sortie
+non journalisée). Reprogrammé : `at` n°10, 24/11 21:15 UTC, même script gardé (`logs/redemarrage_worker.log`).
+
+**⚠️ Reste (décision)** : `routage._capacites` garde la DERNIÈRE file par messagerie, triée par
+IP — « inconnue » passe après `185.255.28.x`, donc les 2 files fantômes PILOTENT encore Yahoo et
+Microsoft pour news.leclientroi.email. Les retirer = supprimer 2 lignes `capacite_files`
+(`sending_ip = 'inconnue'`) + leurs 80 lignes `smtp_reponses` : NON fait (valeurs pilotées par la
+vigie Hall U Need). Même défaut de fond : avec 2 vraies IP (.17 et .68), seule la file .68 compte.
+
 ## 🛠️ 2026-11-23 — Audit serveur : sauvegarde PostgreSQL, ports, certificats, battement, rebonds
 
 **1. PostgreSQL enfin sauvegardé.** Avant : RIEN (backup.sh = DuckDB + code ; GitHub = code).
@@ -64,7 +91,8 @@ redémarrage interdit 07-21 h UTC. Programmé : `at` n°7 (autoblog) 23/11 21:15
 soit `running`, vérifie nouveau PID + battement + /sante 200 ; journal
 `logs/redemarrage_worker.log`). `at` n°8 24/11 01:55 UTC → relevé de `/sante/worker` toutes
 les 30 s pendant 50 min dans `logs/verif_battement_2026-11-24.log` (ligne BILAN à la fin).
-**À vérifier le 24/11 au matin** : les deux journaux.
+**✅ Vérifié le 24/11** : redémarrage OK à 21:15 (nouveau PID, battement, /sante 200) ; pendant le
+réapprentissage de 02:08, `/sante/worker` = 100 réponses 200, 0 autre (`logs/verif_battement_2026-11-24.log`).
 Ce redémarrage charge AUSSI le changement de `jobs/routage.py` validé par Camille (autre
 session, 23/11) : colonne `routage_campagnes.part_max_domaine` (NULL = 10 %), 0,35 pour la
 campagne A. Ne pas l'annuler ; ancien fichier :

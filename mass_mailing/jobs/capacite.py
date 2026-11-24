@@ -167,6 +167,34 @@ def analyser_evenement(event_type: str, p: dict) -> dict | None:
 
 # ── Base : ingestion ──────────────────────────────────────────────────────────
 
+# Sweego REJOUE le même rebond / différé toutes les ~15 min pendant des heures, avec un NOUVEL
+# event_id et, dans les rejeux, un `details` sans l'IP d'envoi (24/11/2026 : 3 rebonds Yahoo/AOL
+# → 66 lignes, 1 boîte pleine Microsoft → 17, et deux files fantômes « inconnue|… »).
+# Règle : une ligne par MESSAGE — un rebond définitif par (adresse, campagne) ; un différé par
+# (adresse, campagne, horodatage), car les rejeux gardent l'horodatage d'origine alors qu'un vrai
+# nouvel essai du serveur en a un autre. Les acceptations n'ont jamais été rejouées.
+CLE_MESSAGE = """CASE WHEN email_hash IS NULL OR campaign_id IS NULL OR etat NOT IN ('hard_bounce', 'deferred')
+                      THEN 'e|' || event_id
+                      WHEN etat = 'hard_bounce' THEN concat_ws('|', 'h', email_hash, campaign_id)
+                      ELSE concat_ws('|', 'd', email_hash, campaign_id, at) END"""
+
+
+def _deja_vu(email_hash, campaign_id, etat: str, at) -> bool:
+    """Ce rebond / différé de ce message est-il déjà enregistré ? (rejeu Sweego, cf. CLE_MESSAGE)"""
+    if etat not in ("hard_bounce", "deferred") or not email_hash or not campaign_id:
+        return False
+    return bool(pg.valeur("""SELECT 1 FROM smtp_reponses WHERE email_hash = %(h)s AND campaign_id = %(c)s AND etat = %(e)s
+                               AND (etat = 'hard_bounce' OR at = %(at)s::timestamptz) LIMIT 1""",
+                          {"h": email_hash, "c": campaign_id, "e": etat, "at": at}))
+
+
+def _ip_connue(email_hash, campaign_id) -> str | None:
+    """IP d'envoi déjà vue pour ce destinataire dans cette campagne (un rejeu Sweego ne la donne plus)."""
+    if not email_hash or not campaign_id:
+        return None
+    return pg.valeur("""SELECT sending_ip FROM smtp_reponses WHERE email_hash = %(h)s AND campaign_id = %(c)s
+                          AND sending_ip <> 'inconnue' ORDER BY at DESC LIMIT 1""", {"h": email_hash, "c": campaign_id})
+
 # ── Espaces clients : événements Resend (13/10/2026) ─────────────────────────
 # Même apprentissage par file (IP + identité + flux + messagerie) que pour Sweego. Resend envoie
 # depuis des IP partagées qu'il ne dévoile pas : l'« IP » de la file est le fournisseur lui-même.
@@ -266,6 +294,10 @@ def ingerer(limite: int = 5000) -> int:
             continue
         r["groupe"] = groupe_de(r["domaine_dest"])
         at = r["at"] or e["received_at"]
+        if _deja_vu(e["email_hash"], e["campaign_id"], r["etat"], at):
+            continue
+        if r["sending_ip"] == "inconnue":
+            r["sending_ip"] = _ip_connue(e["email_hash"], e["campaign_id"]) or "inconnue"
         n += pg.ecrire("""INSERT INTO smtp_reponses (event_id, webhook_id, at, campaign_id, email_hash, sending_ip, identite,
                                 flux, groupe, domaine_dest, mx, zone_sweego, etat, code, code_etendu, categorie, reponse)
                           VALUES (%(ev)s, %(w)s, %(at)s, %(c)s, %(h)s, %(ip)s, %(id)s, %(fx)s, %(g)s, %(dd)s, %(mx)s,
@@ -345,8 +377,10 @@ def _metriques(f: dict, depuis: datetime) -> dict:
                            count(*) FILTER (WHERE categorie LIKE 'permanent%%') AS rebonds,
                            count(*) FILTER (WHERE categorie = 'transient_rate_limit') AS limites,
                            count(*) FILTER (WHERE categorie IN ('permanent_policy_or_spam', 'permanent_authentication')) AS critiques
-                      FROM smtp_reponses WHERE sending_ip = %(ip)s AND identite = %(id)s AND flux = %(fx)s
-                       AND groupe = %(g)s AND at > %(d)s""",
+                      FROM (SELECT DISTINCT ON (""" + CLE_MESSAGE + """) etat, categorie
+                              FROM smtp_reponses WHERE sending_ip = %(ip)s AND identite = %(id)s AND flux = %(fx)s
+                               AND groupe = %(g)s AND at > %(d)s
+                             ORDER BY """ + CLE_MESSAGE + """, at) u""",
                  {"ip": f["sending_ip"], "id": f["identite"], "fx": f["flux"], "g": f["groupe"], "d": depuis})
     m = {k: int(v or 0) for k, v in r.items()}
     if _client():
@@ -448,7 +482,7 @@ def tableau() -> dict:
     charger_mx()
     files = pg.lignes("SELECT * FROM capacite_files ORDER BY sending_ip, identite, groupe")
     envoyes_auj = {(x["sending_ip"], x["identite"], x["flux"], x["groupe"]): x["n"] for x in pg.lignes(
-        """SELECT sending_ip, identite, flux, groupe, count(*) n FROM smtp_reponses
+        """SELECT sending_ip, identite, flux, groupe, count(DISTINCT """ + CLE_MESSAGE + """) n FROM smtp_reponses
             WHERE (at AT TIME ZONE 'Europe/Paris')::date = (now() AT TIME ZONE 'Europe/Paris')::date GROUP BY 1, 2, 3, 4""")}
     ips: dict[str, dict] = {}
     for f in files:
