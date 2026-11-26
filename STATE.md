@@ -4591,3 +4591,24 @@ Deux pièges évités en la construisant :
 d'un échec en cause (clé refusée → `cle`, réseau muet → `reseau` et jamais `cle`, clé absente
 → `missing_key`). 17 suites au vert.
 
+
+### MAJ 2026-11-26 — Pilote de chauffe des campagnes routées (contrôleur + producteur)
+Demande Camille : « je ne peux pas monitorer chaque campagne, la croissance doit être exponentielle ».
+Hall U Need A plafonnait à 7-10 mails/vague depuis le 24/11. Trois causes, trois correctifs :
+- **`jobs/placement.verdicts_ouverture`** lit maintenant les ouvertures **Sweego** (webhook
+  `email_opened`, open.ip_address / user_agent) avec le même classeur `infra/ouvertures`. Avant, en espace
+  Sweego, seule une ouverture Resend ou un clic comptait : toute grosse messagerie passait en SONDE à
+  50 livrés et n en sortait jamais (le BAT de Camille, lu dans Gmail, est noté « proxy » par Sweego).
+  + **iCloud** : moins de 10 % de préchargements Apple sur ≥ 50 livrés = spam probable (`MIN_SIGNAL_ICLOUD`).
+- **`jobs/routage.restants_equilibre`** : l équilibre se calcule sans les messageries exclues / en sonde.
+- **`jobs/pilote.py`** (nouveau, branché dans `routage.vague` avant `planifier(..., paliers)`) :
+  contrôleur `juger()` → vert / orange / rouge / sonde / stop ; producteur `palier_suivant()` → palier
+  par messagerie ×1,5 par vague saine (5, 8, 12, 18, 27, 41…), plafonné à 25 tant que la boîte n est pas
+  prouvée (placement « boîte probable »), ×0,5 sur plainte nouvelle ou rebonds > 3 %, 2 en sonde,
+  **STOP** = 60 livrés en sonde sans un signal → messagerie ajoutée à `groupes_exclus` (réintégration
+  humaine). Table `routage_paliers`, journal `routage.pilote`. Tests `tests/test_pilote.py` (181/181).
+- Chargé au redémarrage sûr du worker : `at` #11 le 26/11 21:20 UTC (scripts/redemarrer_worker_si_libre.sh).
+  Sauvegardes : /home/autoblog/campagnes/hall_u_need/{routage,placement}.py.avant-pilote.
+- Vigie Hall U Need : montée de débits désactivée (`MONTEE_VIGIE = False`), un seul pilote.
+- Note : l at #10 (redémarrage du 24/11 pour le correctif capacite.py) n a jamais tourné ; le worker
+  tournait encore depuis le 23/11 21:15 UTC → #11 charge aussi ce correctif.

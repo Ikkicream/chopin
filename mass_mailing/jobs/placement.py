@@ -38,12 +38,18 @@ MIN_LIVRES = 50
 RATIO_ALERTE = 0.30
 MIN_LIVRES_REFERENCE = 100
 JOURS = 7
+# iCloud (26/11/2026) : en boîte de réception, Apple Mail précharge presque chaque mail. 1 préchargement
+# sur 96 livrés (Hall U Need A) n'est pas une boîte de réception, c'est un dossier Spam.
+MIN_SIGNAL_ICLOUD = 0.10
 BOITE, SPAM, INCONNU = "boite_probable", "spam_probable", "inconnu"
 
 
 def verdicts_ouverture(identite: str, depuis=None) -> dict[int, str]:
-    """{recipient_id: humain|apple|machine} pour les ouvertures qui portent IP et logiciel (Resend).
-    Les autres (Sweego : ni IP ni logiciel) n'y sont pas : l'appelant garde l'ouverture brute."""
+    """{recipient_id: humain|apple|machine} pour les ouvertures qui portent IP et logiciel : Resend, et
+    Sweego (webhook `email_opened` : open.ip_address / open.user_agent — 26/11/2026, Hall U Need : sans
+    elles, aucune ouverture Sweego n'était jamais « vraie », Gmail lisant les images par son proxy, et
+    chaque grosse messagerie restait en sonde). Les ouvertures sans ces données n'y sont pas :
+    l'appelant garde l'ouverture brute."""
     from infra import ouvertures
     evs = pg.lignes("""
         SELECT r.id, w.raw_payload::jsonb #>> '{data,open,ipAddress}' AS ip, w.raw_payload::jsonb #>> '{data,open,userAgent}' AS ua,
@@ -52,6 +58,14 @@ def verdicts_ouverture(identite: str, depuis=None) -> dict[int, str]:
           JOIN webhook_events w ON w.provider = 'resend' AND w.event_type = 'email.opened'
                                AND w.raw_payload::jsonb #>> '{data,email_id}' = r.provider_message_id
          WHERE r.provider_message_id IS NOT NULL AND %(i)s = ANY(COALESCE(c.sending_domains, ARRAY[%(i)s]))
+           AND (%(d)s::timestamptz IS NULL OR r.submitted_at >= %(d)s)
+        UNION ALL
+        SELECT r.id, w.raw_payload::jsonb #>> '{open,ip_address}', w.raw_payload::jsonb #>> '{open,user_agent}',
+               EXTRACT(EPOCH FROM (COALESCE((w.raw_payload::jsonb ->> 'timestamp')::timestamptz, w.received_at) - r.delivered_at))
+          FROM recipients r JOIN campaigns c ON c.id = r.campaign_id
+          JOIN webhook_events w ON w.provider = 'sweego' AND w.event_type = 'email_opened'
+                               AND w.campaign_id = r.campaign_id AND w.email_hash = r.email_hash
+         WHERE %(i)s = ANY(COALESCE(c.sending_domains, ARRAY[%(i)s]))
            AND (%(d)s::timestamptz IS NULL OR r.submitted_at >= %(d)s)""", {"i": identite, "d": depuis})
     par: dict[int, list[str]] = {}
     for e in evs:
@@ -97,6 +111,9 @@ def verdict_placement(groupe: str, livres: int, humains: int, apple: int, taux_r
     taux = signal / livres
     if signal == 0:
         return SPAM, f"0 vraie ouverture sur {livres} livrés en {JOURS} j"
+    if groupe == "icloud" and taux < MIN_SIGNAL_ICLOUD:
+        return SPAM, (f"{taux:.1%} de préchargements Apple / ouvertures sur {livres} livrés : en boîte de réception, "
+                      f"Apple Mail en précharge presque tous (moins de {MIN_SIGNAL_ICLOUD:.0%})")
     if taux_reference and taux < RATIO_ALERTE * taux_reference:
         return SPAM, (f"{taux:.1%} d'ouvertures humaines contre {taux_reference:.1%} ailleurs "
                       f"(moins de {RATIO_ALERTE:.0%}) sur {livres} livrés")

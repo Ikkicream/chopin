@@ -29,7 +29,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from infra import pg  # noqa: E402
-from jobs import capacite, envoi, file, placement  # noqa: E402
+from jobs import capacite, envoi, file, pilote, placement  # noqa: E402
 
 PARIS = ZoneInfo("Europe/Paris")
 PART_BASSE = 0.3
@@ -184,10 +184,13 @@ def taux_lisse(ouverts: int, livres: int) -> float:
 
 
 def planifier(restants: dict[str, int], taux: dict[str, float], capacites: dict[str, dict], part_basse: float,
-              exclus: dict[str, str] | None = None, placements: dict[str, dict] | None = None) -> list[dict]:
+              exclus: dict[str, str] | None = None, placements: dict[str, dict] | None = None,
+              paliers: dict[str, dict] | None = None) -> list[dict]:
     """Plan d'une vague. restants : adresses en réserve par messagerie ; taux : ouverture lissée ;
     capacites : {groupe: {debit_heure, restant_jour, etat}} ; exclus : {groupe: motif} retirés du routage ;
-    placements : {groupe: {etat, motif}} (jobs/placement.py). Renvoie [{groupe, priorite, volume, raison}]."""
+    placements : {groupe: {etat, motif}} (jobs/placement.py) ; paliers : {groupe: {palier, verdict, motif}}
+    (jobs/pilote.py, 26/11/2026) — le volume d'une messagerie ne dépasse jamais son palier.
+    Renvoie [{groupe, priorite, volume, raison}]."""
     exclus = exclus or {}
     placements = placements or {}
     en_spam = {g for g, p in placements.items() if p.get("etat") == placement.SPAM}
@@ -211,6 +214,11 @@ def planifier(restants: dict[str, int], taux: dict[str, float], capacites: dict[
             volume = 1        # toujours un peu de présence, même en priorité basse
         raison = (f"priorité {'1' if haute else '2'} : ouverture humaine {taux.get(g, 0):.1%}, "
                   f"part {int(part * 100)} % du débit {debit:.0f}/h, reste du jour {reste_jour}")
+        pil = (paliers or {}).get(g)
+        if pil is not None and g not in en_spam:
+            if pil["palier"] < volume:
+                volume = pil["palier"]
+            raison = f"pilote {pil['verdict'].upper()} · palier {pil['palier']}/vague ({pil['motif']}) · " + raison
         if g in en_spam:
             volume = min(volume, SONDE)
             raison = f"SONDE {SONDE}/vague — spam probable : {placements[g].get('motif', '')}"
@@ -230,6 +238,15 @@ def plafonds_equilibre(restants: dict[str, int], total: int) -> dict[str, int]:
     import math
     n = sum(restants.values())
     return {g: max(1, math.ceil(total * FACTEUR_EQUILIBRE * k / n)) for g, k in restants.items()} if n else {}
+
+
+def restants_equilibre(restants: dict[str, int], exclus: dict[str, str], plan: list[dict]) -> dict[str, int]:
+    """Fonction PURE : la réserve sur laquelle se calcule l'équilibre — sans les messageries retirées,
+    en sonde ou à 0 dans le plan (26/11/2026, Hall U Need A : 2 479 Gmail en sonde « pesaient » dans
+    la réserve, et La Poste ou SFR, saines, étaient bornées à 1 mail par vague)."""
+    par = {p["groupe"]: p for p in plan}
+    return {g: n for g, n in restants.items()
+            if g not in exclus and not (par.get(g) or {}).get("sonde") and (par.get(g) or {}).get("volume", 0) > 0}
 
 
 def domaines_a_bloquer(stats: dict[str, dict], deja: dict[str, str]) -> dict[str, str]:
@@ -546,7 +563,24 @@ def vague(campaign_id: str) -> dict:
         placements = placement.suivre(campaign_id, identite)
     except Exception:  # noqa: BLE001 — sans mesure, la vague part sur les autres règles
         placements = {}
-    plan = planifier(restants, _taux_par_groupe(identite), _capacites(identite), float(rc["part_basse"]), exclus, placements)
+    # Pilote de chauffe (26/11/2026) : le contrôleur juge chaque messagerie, le producteur fixe son palier.
+    try:
+        pilotage = pilote.piloter(campaign_id, identite, placements,
+                                  sorted(g for g, n in restants.items() if n > 0 and g not in exclus))
+    except Exception as e:  # noqa: BLE001 — sans pilote, la vague part sur les autres règles (et le dit)
+        pilotage = {}
+        with pg.connexion() as cur:
+            envoi._audit(cur, campaign_id, "worker", "routage", "routage.pilote", f"Pilote indisponible : {str(e)[:200]}")
+    arrets = {g: f"arrêt du pilote : {p['motif']}" for g, p in pilotage.items() if p["verdict"] == pilote.STOP}
+    if arrets:
+        exclus.update(arrets)
+        pg.ecrire("UPDATE routage_campagnes SET groupes_exclus = %(e)s::jsonb WHERE campaign_id = %(c)s",
+                  {"e": json.dumps(exclus, ensure_ascii=False), "c": campaign_id})
+        with pg.connexion() as cur:
+            envoi._audit(cur, campaign_id, "worker", "routage", "routage.exclusion",
+                         " ; ".join(f"{capacite.NOMS.get(g, g)} : {m}" for g, m in arrets.items()))
+    plan = planifier(restants, _taux_par_groupe(identite), _capacites(identite), float(rc["part_basse"]), exclus, placements,
+                     pilotage)
     # Fiche de décision (skill pilotage § 15) : chaque file dit ce qui a été mesuré et ce qui en découle.
     caps = _capacites(identite)
     for p in plan:
@@ -587,7 +621,7 @@ def vague(campaign_id: str) -> dict:
         candidats[p["groupe"]] = [(i, domaine_de.get(i, "")) for i in ids]
     # Aucun domaine destinataire au-delà de 10 % de la vague (21/10/2026).
     total = sum(p["volume"] for p in plan)
-    plafonds = plafonds_equilibre({g: n for g, n in restants.items() if g not in exclus}, total)
+    plafonds = plafonds_equilibre(restants_equilibre(restants, exclus, plan), total)
     part_dom = float(rc["part_max_domaine"]) if rc.get("part_max_domaine") is not None else None
     selection = choisir(candidats, {p["groupe"]: p["volume"] for p in plan}, maxima, [p["groupe"] for p in plan],
                         plafonds, set(dom_exclus), part_dom)
@@ -634,7 +668,7 @@ def vague(campaign_id: str) -> dict:
         envoi._audit(cur, campaign_id, "worker", "routage", "routage.vague",
                      f"Vague {numero} : {len(choisis)} mail(s) — " + ", ".join(f"{capacite.NOMS.get(p['groupe'], p['groupe'])} {p['pris']}" for p in lignes_plan if p["pris"]),
                      {"plan": lignes_plan, "placements": placements, "domaines_exclus": dom_exclus,
-                      "plafond_domaine": cap_dom, "plafonds_equilibre": plafonds})
+                      "plafond_domaine": cap_dom, "plafonds_equilibre": plafonds, "pilote": pilotage})
     return {"numero": numero, "envoyes": len(choisis), "plan": lignes_plan}
 
 
