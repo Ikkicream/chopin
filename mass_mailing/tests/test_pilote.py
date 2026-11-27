@@ -6,9 +6,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from jobs import placement  # noqa: E402
-from jobs.pilote import (DEPART, EN_SONDE, ORANGE, PALIER_SANS_PREUVE, ROUGE, SONDE, SONDE_MAX, STOP, VERT,  # noqa: E402
-                         juger, palier_suivant)
-from jobs.routage import planifier, plafonds_equilibre, restants_equilibre, taux_lisse  # noqa: E402
+from jobs.pilote import (DEPART, EN_SONDE, ORANGE, PALIER_SANS_PREUVE, ROUGE, SONDE, SONDE_JOUR, SONDE_MAX, STOP,  # noqa: E402
+                         VERT, juger, palier_suivant, sonde_par_vague)
+from jobs.routage import choisir, planifier, plafonds_equilibre, restants_equilibre, taux_lisse  # noqa: E402
 
 CAP = {"orange": {"debit_heure": 44, "restant_jour": 400, "etat": "warming"},
        "gmail": {"debit_heure": 186, "restant_jour": 798, "etat": "warming"},
@@ -42,13 +42,23 @@ class Controleur(unittest.TestCase):
     def test_spam_probable_sonde(self):
         self.assertEqual(juger(placement.SPAM, 100, 0, 0, False, 20, 0)[0], EN_SONDE)
 
-    def test_spam_persistant_stop(self):
-        v, motif = juger(placement.SPAM, 100, 0, 0, False, SONDE_MAX, 0)
-        self.assertEqual(v, STOP)
-        self.assertIn("0 signal", motif)
+    def test_spam_persistant_reste_en_sonde_jamais_stop(self):
+        # Camille, 27/11 : « minimum 20 emails par jour », jamais d'arrêt.
+        v, motif = juger(placement.SPAM, 100, 0, 0, False, SONDE_MAX * 3, 0)
+        self.assertEqual(v, EN_SONDE)
+        self.assertIn("persistant", motif)
 
-    def test_sonde_avec_signal_ne_stoppe_pas(self):
-        self.assertEqual(juger(placement.SPAM, 100, 0, 0, False, SONDE_MAX + 40, 1)[0], EN_SONDE)
+    def test_un_seul_signal_ne_suffit_pas(self):
+        self.assertEqual(juger(placement.SPAM, 100, 0, 0, False, 30, 1)[0], EN_SONDE)
+
+    def test_reprise_quand_la_sonde_montre_des_lecteurs(self):
+        # Outlook sur Hall U Need A, 27/11 : 9 signaux sur 93 livrés en sonde.
+        v, motif = juger(placement.SPAM, 100, 0, 0, False, 93, 9)
+        self.assertEqual(v, VERT)
+        self.assertIn("reprise", motif)
+
+    def test_signaux_trop_dilues_restent_en_sonde(self):
+        self.assertEqual(juger(placement.SPAM, 100, 0, 0, False, 200, 2)[0], EN_SONDE)
 
     def test_plainte_prime_sur_tout(self):
         self.assertEqual(juger(placement.SPAM, 100, 0, 1, True, SONDE_MAX, 0)[0], ROUGE)
@@ -92,11 +102,24 @@ class Producteur(unittest.TestCase):
         self.assertEqual(palier_suivant(3, 3, ROUGE, VERT, True), SONDE)
 
     def test_sonde_puis_sortie_repart_petit(self):
-        self.assertEqual(palier_suivant(60, 60, EN_SONDE, VERT, False), SONDE)
+        self.assertEqual(palier_suivant(60, 60, EN_SONDE, VERT, False, 0, 14), SONDE)
         self.assertEqual(palier_suivant(SONDE, SONDE, VERT, EN_SONDE, True), DEPART)
 
-    def test_stop(self):
-        self.assertEqual(palier_suivant(60, 60, STOP, EN_SONDE, False), 0)
+    def test_ancien_stop_redevient_sonde(self):
+        self.assertEqual(palier_suivant(0, 0, EN_SONDE, STOP, False, 0, 10), SONDE)
+        self.assertEqual(palier_suivant(0, 0, VERT, STOP, False), DEPART)
+
+    def test_sonde_atteint_20_par_jour(self):
+        # 14 vagues de 8 h à 21 h : la somme des sondes atteint exactement le quota.
+        deja = 0
+        for restantes in range(14, 0, -1):
+            deja += sonde_par_vague(deja, restantes)
+        self.assertEqual(deja, SONDE_JOUR)
+
+    def test_sonde_rattrape_si_la_journee_commence_tard(self):
+        self.assertEqual(sonde_par_vague(0, 4), 5)
+        self.assertEqual(sonde_par_vague(18, 3), 1)
+        self.assertEqual(sonde_par_vague(SONDE_JOUR, 3), 0)
 
 
 class Branchement(unittest.TestCase):
@@ -112,6 +135,28 @@ class Branchement(unittest.TestCase):
         pl = {"gmail": {"etat": placement.SPAM, "motif": "0 vraie ouverture"}}
         p = {x["groupe"]: x for x in planifier({"gmail": 2000}, TAUX, CAP, 0.3, None, pl, pil)}
         self.assertEqual(p["gmail"]["volume"], SONDE)
+
+    def test_reprise_du_pilote_leve_la_sonde_du_placement(self):
+        pil = {"microsoft": {"palier": DEPART, "verdict": VERT, "motif": "reprise : 9 vrais signaux"}}
+        pl = {"microsoft": {"etat": placement.SPAM, "motif": "0,9 % contre 2,9 %"}}
+        cap = {**CAP, "microsoft": {"debit_heure": 117, "restant_jour": 389, "etat": "warming"}}
+        p = {x["groupe"]: x for x in planifier({"microsoft": 1298}, {"microsoft": 0.01}, cap, 0.3, None, pl, pil)}
+        self.assertFalse(p["microsoft"]["sonde"])
+        self.assertEqual(p["microsoft"]["volume"], DEPART)
+
+    def test_sonde_du_pilote_suit_le_quota(self):
+        pil = {"gmail": {"palier": 4, "verdict": EN_SONDE, "motif": "spam persistant"}}
+        pl = {"gmail": {"etat": placement.SPAM, "motif": "0 vraie ouverture"}}
+        p = {x["groupe"]: x for x in planifier({"gmail": 2000}, TAUX, CAP, 0.3, None, pl, pil)}
+        self.assertEqual(p["gmail"]["volume"], 4)
+        self.assertIn("20/jour", p["gmail"]["raison"])
+
+    def test_sonde_exemptee_de_la_part_par_domaine(self):
+        cand = {"gmail": [(i, "gmail.com") for i in range(50)], "orange": [(100 + i, "orange.fr") for i in range(50)]}
+        # Vague de 12 : 10 % = 1 par domaine ; la sonde Gmail doit quand même partir à 2.
+        pris = choisir(cand, {"gmail": 2, "orange": 10}, {"gmail": 2, "orange": 10}, ["orange", "gmail"], None, None, 0.10, {"gmail"})
+        self.assertEqual(len(pris["gmail"]), 2)
+        self.assertEqual(len(pris["orange"]), 1)
 
     def test_sans_pilote_rien_ne_change(self):
         a = planifier({"gmail": 2000, "orange": 85}, TAUX, CAP, 0.3)

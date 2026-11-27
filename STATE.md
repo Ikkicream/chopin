@@ -4612,3 +4612,14 @@ Hall U Need A plafonnait à 7-10 mails/vague depuis le 24/11. Trois causes, troi
 - Vigie Hall U Need : montée de débits désactivée (`MONTEE_VIGIE = False`), un seul pilote.
 - Note : l at #10 (redémarrage du 24/11 pour le correctif capacite.py) n a jamais tourné ; le worker
   tournait encore depuis le 23/11 21:15 UTC → #11 charge aussi ce correctif.
+
+### MAJ 2026-11-27 — Pilote : plus jamais d arrêt, sonde ≥ 20 mails/jour, sortie de sonde autonome
+Camille : « le pilote doit rester en sonde minimum 20 emails par jour puis l agent doit se débrouiller seul ».
+- `pilote.juger` ne rend plus STOP : spam persistant = SONDE. Sonde = `SONDE_JOUR` (20) mails/jour au
+  minimum, répartis sur les vagues restantes (`sonde_par_vague`).
+- **Reprise autonome** : ≥ 2 vrais signaux ET ≥ 3 % des livrés en sonde sur 7 j → VERT, palier 5 puis ×1,5
+  (≤ 25 sans preuve de boîte). Si les nouveaux envois ne rapportent rien, le taux retombe et la messagerie
+  repasse seule en sonde. `planifier` suit le pilote, plus le seul placement 7 j.
+- La sonde n est plus bornée par la part max par domaine (`choisir(..., sondes)`), sinon Gmail = 1/vague.
+- Les exclusions « arrêt du pilote » (Gmail, iCloud sur Hall U Need A, posées le 27/11 matin) sont levées
+  automatiquement à la 1re vague du nouveau code. 188/188 tests. Chargé par `at` le 27/11 21:20 UTC.

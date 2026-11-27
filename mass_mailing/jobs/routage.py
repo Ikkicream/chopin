@@ -193,7 +193,10 @@ def planifier(restants: dict[str, int], taux: dict[str, float], capacites: dict[
     Renvoie [{groupe, priorite, volume, raison}]."""
     exclus = exclus or {}
     placements = placements or {}
-    en_spam = {g for g, p in placements.items() if p.get("etat") == placement.SPAM}
+    # Avec le pilote (27/11/2026), c'est LUI qui dit qui est en sonde : il fait sortir de la sonde une
+    # messagerie dont la sonde récente montre de vrais lecteurs, même si la mesure sur 7 j dit spam.
+    en_spam = {g for g, p in placements.items() if p.get("etat") == placement.SPAM
+               and (g not in (paliers or {}) or paliers[g]["verdict"] in (pilote.EN_SONDE, pilote.STOP))}
     prio1 = {g for g, n in restants.items() if n > 0 and taux.get(g, 0) >= SEUIL_PRIORITE and g not in en_spam}
     plan = []
     for g, n in sorted(restants.items(), key=lambda kv: -taux.get(kv[0], 0)):
@@ -220,8 +223,10 @@ def planifier(restants: dict[str, int], taux: dict[str, float], capacites: dict[
                 volume = pil["palier"]
             raison = f"pilote {pil['verdict'].upper()} · palier {pil['palier']}/vague ({pil['motif']}) · " + raison
         if g in en_spam:
-            volume = min(volume, SONDE)
-            raison = f"SONDE {SONDE}/vague — spam probable : {placements[g].get('motif', '')}"
+            sonde = pil["palier"] if pil is not None else SONDE
+            volume = min(volume, sonde)
+            raison = (f"SONDE {sonde}/vague (≥ {pilote.SONDE_JOUR}/jour) — {pil['motif']}" if pil is not None
+                      else f"SONDE {SONDE}/vague — spam probable : {placements[g].get('motif', '')}")
         plan.append({"groupe": g, "priorite": 1 if haute else 2, "volume": volume, "raison": raison, "sonde": g in en_spam})
     return plan
 
@@ -265,12 +270,14 @@ def domaines_a_bloquer(stats: dict[str, dict], deja: dict[str, str]) -> dict[str
 
 def choisir(candidats: dict[str, list[tuple[int, str]]], volumes: dict[str, int], maxima: dict[str, int],
             ordre: list[str], plafonds: dict[str, int] | None = None, bloques: set[str] | None = None,
-            part: float | None = None) -> dict[str, list[int]]:
+            part: float | None = None, sondes: set[str] | None = None) -> dict[str, list[int]]:
     """Le plafond de 10 % se calcule sur la vague RÉELLE (22/10/2026 : vague 40 prévue à ~125,
-    partie à 75 → wanadoo.fr à 16 %). On resserre jusqu'à ce que la vague tienne la règle."""
+    partie à 75 → wanadoo.fr à 16 %). On resserre jusqu'à ce que la vague tienne la règle.
+    sondes : messageries en sonde, servies jusqu'à leur (petit) volume même au-delà de la part par
+    domaine — sinon une sonde Gmail tombe à 1 mail par vague et n'atteint jamais 20/jour (27/11/2026)."""
     total = sum(volumes.values())
     for _ in range(4):
-        pris = _choisir(candidats, volumes, maxima, ordre, plafonds, bloques, total, part)
+        pris = _choisir(candidats, volumes, maxima, ordre, plafonds, bloques, total, part, sondes)
         n = sum(len(v) for v in pris.values())
         if n >= total or plafond_domaine(n, part) >= plafond_domaine(total, part):
             return pris
@@ -278,7 +285,7 @@ def choisir(candidats: dict[str, list[tuple[int, str]]], volumes: dict[str, int]
     return pris
 
 
-def _choisir(candidats, volumes, maxima, ordre, plafonds, bloques, total, part=None) -> dict[str, list[int]]:
+def _choisir(candidats, volumes, maxima, ordre, plafonds, bloques, total, part=None, sondes=None) -> dict[str, list[int]]:
     """Fonction PURE : destinataires d'une vague, aucun domaine au-delà de PART_MAX_DOMAINE.
     candidats : {groupe: [(id, domaine)]} dans l'ordre de préférence ; volumes : ce que le plan donne
     à chaque messagerie ; maxima : ce que sa capacité permet (avant warm-up) ; ordre : priorité.
@@ -287,6 +294,7 @@ def _choisir(candidats, volumes, maxima, ordre, plafonds, bloques, total, part=N
     bloques : domaines qui ne reçoivent plus rien (plainte, rebonds)."""
     plafonds = plafonds or {}
     bloques = bloques or set()
+    sondes = sondes or set()
     cap = plafond_domaine(total, part)
     par_dom: dict[str, int] = {}
     pris: dict[str, list[int]] = {g: [] for g in ordre}
@@ -299,7 +307,7 @@ def _choisir(candidats, volumes, maxima, ordre, plafonds, bloques, total, part=N
                 continue
             if len(pris[g]) >= jusqua or sum(len(v) for v in pris.values()) >= total:
                 return
-            if i in vus or par_dom.get(d, 0) >= cap:
+            if i in vus or (g not in sondes and par_dom.get(d, 0) >= cap):
                 continue
             pris[g].append(i); vus.add(i); par_dom[d] = par_dom.get(d, 0) + 1
 
@@ -538,6 +546,16 @@ def vague(campaign_id: str) -> dict:
             envoi._terminer_si_fini(cur, campaign_id)
         return {"termine": True}
     exclus = dict(rc.get("groupes_exclus") or {})
+    # 27/11/2026 : le pilote n'arrête plus jamais une messagerie (sonde ≥ 20/jour à la place). Les arrêts
+    # qu'il avait posés le 27/11 au matin (Gmail, iCloud sur Hall U Need A) sont levés d'eux-mêmes.
+    leves = {g: m for g, m in exclus.items() if str(m).startswith("arrêt du pilote")}
+    if leves:
+        exclus = {g: m for g, m in exclus.items() if g not in leves}
+        pg.ecrire("UPDATE routage_campagnes SET groupes_exclus = %(e)s::jsonb WHERE campaign_id = %(c)s",
+                  {"e": json.dumps(exclus, ensure_ascii=False), "c": campaign_id})
+        with pg.connexion() as cur:
+            envoi._audit(cur, campaign_id, "worker", "routage", "routage.exclusion",
+                         "Réintégrées en sonde (≥ 20 mails/jour) : " + ", ".join(capacite.NOMS.get(g, g) for g in leves))
     nouvelles = exclusions_auto(_invalides_campagne(campaign_id), exclus)
     if nouvelles:
         exclus.update(nouvelles)
@@ -624,7 +642,7 @@ def vague(campaign_id: str) -> dict:
     plafonds = plafonds_equilibre(restants_equilibre(restants, exclus, plan), total)
     part_dom = float(rc["part_max_domaine"]) if rc.get("part_max_domaine") is not None else None
     selection = choisir(candidats, {p["groupe"]: p["volume"] for p in plan}, maxima, [p["groupe"] for p in plan],
-                        plafonds, set(dom_exclus), part_dom)
+                        plafonds, set(dom_exclus), part_dom, {p["groupe"] for p in plan if p.get("sonde")})
     cap_dom = plafond_domaine(total, part_dom)
     for p in plan:
         pris = selection.get(p["groupe"], [])
