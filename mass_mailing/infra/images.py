@@ -44,6 +44,53 @@ def heberger(html: str) -> tuple[str, int]:
     return RE_DATA.sub(remplacer, html or ""), n
 
 
+RE_IMG_DISTANTE = re.compile(r"""(<img\b[^>]*?\bsrc\s*=\s*["'])(https?://[^"'\s]+)(["'])""", re.I)
+GENRES_HTTP = {"image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+
+
+def _telecharger(url_image: str) -> tuple[bytes, str] | None:
+    import requests
+    try:
+        r = requests.get(url_image, timeout=10, headers={"User-Agent": "Mozilla/5.0"}, stream=True)
+        genre = GENRES_HTTP.get((r.headers.get("Content-Type") or "").split(";")[0].strip().lower())
+        if r.status_code != 200 or not genre:
+            return None
+        contenu = r.raw.read(MAX_OCTETS + 1, decode_content=True)
+        return (contenu, genre) if contenu and len(contenu) <= MAX_OCTETS else None
+    except Exception:  # noqa: BLE001 — une image injoignable reste où elle est
+        return None
+
+
+def heberger_distantes(html: str, telecharger=None) -> tuple[str, int, list[str]]:
+    """Images hébergées AILLEURS (<img src="https://…">) → copiées chez nous (02/12/2026, MOJO B :
+    8 images sur bemages.s3.amazonaws.com, le stockage partagé de l'éditeur Beefree, utilisé par des
+    milliers d'expéditeurs dont des spammeurs). Les filtres jugent aussi les domaines des images ;
+    les nôtres sont servies par Mass Email, adresse = empreinte, contenu identique au pixel près.
+    Renvoie (html, nombre d'images rapatriées, adresses restées dehors faute de téléchargement)."""
+    from urllib.parse import urlsplit
+    chez_nous = urlsplit(desinscription.BASE_PUBLIQUE).netloc.lower()
+    telecharger = telecharger or _telecharger
+    faites: dict[str, str | None] = {}
+    echecs: list[str] = []
+
+    def remplacer(m: re.Match) -> str:
+        src = m.group(2).replace("&amp;", "&")
+        if urlsplit(src).netloc.lower() == chez_nous:
+            return m.group(0)
+        if src not in faites:
+            r = telecharger(src)
+            if r:
+                d = stockage.deposer(r[0], "img")
+                faites[src] = url(d["sha256"], r[1])
+            else:
+                faites[src] = None
+                echecs.append(src)
+        return m.group(0) if faites[src] is None else m.group(1) + faites[src] + m.group(3)
+
+    h = RE_IMG_DISTANTE.sub(remplacer, html or "")
+    return h, sum(1 for v in faites.values() if v), echecs
+
+
 def lire(nom: str) -> tuple[bytes, str] | None:
     m = re.fullmatch(r"([0-9a-f]{64})\.(png|jpg|jpeg|gif|webp)", nom or "")
     if not m:

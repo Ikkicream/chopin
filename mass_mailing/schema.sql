@@ -101,6 +101,9 @@ ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS dispatch_mode TEXT NOT NULL DEFAU
 ALTER TABLE campaigns DROP CONSTRAINT IF EXISTS campaigns_dispatch_mode_check;
 ALTER TABLE campaigns ADD CONSTRAINT campaigns_dispatch_mode_check
     CHECK (dispatch_mode IN ('progressive','after_validation'));
+-- Date de fin de l'offre (02/12/2026) : dernier jour valable, heure de Paris. Le lendemain,
+-- plus rien ne part et la campagne est stoppée d'elle-même (jobs/envoi.expirer_offres).
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS offre_fin DATE;
 
 
 -- ── Versions de cible (un CSV importé = une version figée) ───────────────────

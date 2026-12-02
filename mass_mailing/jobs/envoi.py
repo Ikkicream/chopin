@@ -121,6 +121,29 @@ def expediteur(c: dict, profil: dict | None, email_hash: str | None = None) -> d
             "tenant": pg.schema_courant()[4:] if pg.schema_courant() != pg.SCHEMA else ""}
 
 
+# ── Date de fin de l'offre (02/12/2026) ──────────────────────────────────────
+# Camille, après MOJO A (« -50 % … jusqu'au 29/11 », restée « en cours » avec 4 160 adresses
+# en file) : « une simple date de fin de l'offre suffit ». C'est le DERNIER jour valable, à
+# l'heure de Paris. Le lendemain, rien ne part plus — ni lot en cours, ni départ programmé,
+# ni relance — et la campagne est stoppée d'elle-même : ce n'est plus une règle à se rappeler.
+def offre_expiree(c: dict) -> bool:
+    f = c.get("offre_fin")
+    return bool(f and f < datetime.now(PARIS).date())
+
+
+def expirer_offres() -> list[str]:
+    """Appelé par le worker à chaque tour, dans chaque espace : stoppe les campagnes encore
+    actives dont l'offre est passée. Rend les identifiants stoppés."""
+    stoppees = []
+    for c in pg.lignes("""SELECT id, offre_fin FROM campaigns
+                           WHERE offre_fin IS NOT NULL AND status IN ('sending','paused','scheduled')
+                             AND offre_fin < (now() AT TIME ZONE 'Europe/Paris')::date"""):
+        stopper(str(c["id"]), "fin de l'offre", motif=f"offre expirée le {c['offre_fin']:%d/%m/%Y}",
+                acteur_type="system")
+        stoppees.append(str(c["id"]))
+    return stoppees
+
+
 # ── Contrôles avant envoi ────────────────────────────────────────────────────
 
 def preflight(campaign_id: str, acteur: str) -> dict:
@@ -225,6 +248,11 @@ def preflight(campaign_id: str, acteur: str) -> dict:
     ajoute("sweego", sw.get("ok"), f"{nom_f} accepte le message (test à blanc, rien n'est envoyé)"
            + ("" if sw.get("ok") else f" — {sw.get('erreur')}"))
 
+    if c.get("offre_fin"):
+        ajoute("offre", not offre_expiree(c),
+               f"Offre valable jusqu'au {c['offre_fin']:%d/%m/%Y} : plus rien ne part après"
+               if not offre_expiree(c) else f"L'offre a pris fin le {c['offre_fin']:%d/%m/%Y} : plus rien ne peut partir")
+
     ok = all(x["ok"] for x in ctrl if x["bloquant"])
     snap = {"ok": ok, "controles": ctrl, "champs_sweego": champs, "html_hash": c["html_hash"], "subject": c["subject"],
             "profil_id": str(profil["id"]) if profil else None, "eligibles": eligibles,
@@ -249,6 +277,8 @@ def autoriser(campaign_id: str, acteur: str) -> dict:
         c = cur.fetchone()
         if not c:
             raise ErreurDefinitive("campagne introuvable")
+        if offre_expiree(c):
+            raise ErreurDefinitive(f"l'offre a pris fin le {c['offre_fin']:%d/%m/%Y} : plus rien ne peut partir")
         snap = c["preflight_snapshot"] or {}
         if not snap.get("ok"):
             raise ErreurDefinitive("les contrôles avant envoi ne sont pas au vert")
@@ -328,7 +358,7 @@ def empiler_lots(campaign_id: str) -> int:
 STATUTS_STOPPABLES = ("sending", "paused", "scheduled")
 
 
-def stopper(campaign_id: str, acteur: str) -> dict:
+def stopper(campaign_id: str, acteur: str, motif: str | None = None, acteur_type: str = "user") -> dict:
     with pg.connexion() as cur:
         cur.execute("SELECT status FROM campaigns WHERE id = %(c)s FOR UPDATE", {"c": campaign_id})
         c = cur.fetchone()
@@ -337,8 +367,8 @@ def stopper(campaign_id: str, acteur: str) -> dict:
         if c["status"] not in STATUTS_STOPPABLES:
             raise ErreurDefinitive(f"impossible de stopper une campagne « {c['status']} »")
         cur.execute("""UPDATE campaigns SET status = 'cancelled', stoppee_le = now(), statut_avant_stop = %(s)s,
-                              paused_at = NULL, updated_at = now() WHERE id = %(c)s""",
-                    {"c": campaign_id, "s": c["status"]})
+                              cancellation_reason = %(m)s, paused_at = NULL, updated_at = now() WHERE id = %(c)s""",
+                    {"c": campaign_id, "s": c["status"], "m": motif})
         cur.execute("""UPDATE sending_batches SET status = 'cancelled'
                         WHERE campaign_id = %(c)s AND status IN ('pending','scheduled')""", {"c": campaign_id})
         cur.execute("""UPDATE jobs SET status = 'completed', last_error = 'annulé : campagne stoppée'
@@ -351,8 +381,9 @@ def stopper(campaign_id: str, acteur: str) -> dict:
                               count(*) FILTER (WHERE submitted_at IS NOT NULL) AS partis
                          FROM recipients WHERE campaign_id = %(c)s""", {"c": campaign_id})
         n = cur.fetchone()
-        _audit(cur, campaign_id, "user", acteur, "sending.stopped",
-               f"Campagne stoppée : {n['partis']} mail(s) parti(s), {n['restants']} gardé(s) pour une relance")
+        _audit(cur, campaign_id, acteur_type, acteur, "sending.stopped",
+               f"Campagne stoppée{' (' + motif + ')' if motif else ''} : {n['partis']} mail(s) parti(s), "
+               f"{n['restants']} gardé(s) pour une relance")
     return {"ok": True, "partis": n["partis"], "restants": n["restants"]}
 
 
@@ -360,10 +391,13 @@ def relancer_stoppee(campaign_id: str, acteur: str) -> dict:
     """Remet en route une campagne stoppée : ses destinataires non envoyés repartent, avec les
     mêmes contrôles que le feu vert (`autoriser`)."""
     with pg.connexion() as cur:
-        cur.execute("SELECT status, stoppee_le FROM campaigns WHERE id = %(c)s FOR UPDATE", {"c": campaign_id})
+        cur.execute("SELECT status, stoppee_le, offre_fin FROM campaigns WHERE id = %(c)s FOR UPDATE", {"c": campaign_id})
         c = cur.fetchone()
         if not c or c["status"] != "cancelled" or not c["stoppee_le"]:
             raise ErreurDefinitive("seule une campagne stoppée peut être relancée ainsi")
+        if offre_expiree(c):
+            raise ErreurDefinitive(f"l'offre a pris fin le {c['offre_fin']:%d/%m/%Y} : "
+                                   "repoussez la date de fin de l'offre avant de relancer")
         cur.execute("""SELECT count(*) AS n FROM recipients WHERE campaign_id = %(c)s AND send_status = 'queued'""",
                     {"c": campaign_id})
         if not cur.fetchone()["n"]:
@@ -392,7 +426,7 @@ def envoyer_lot(job: dict, *, envoyeur=None) -> dict:
     sb_id = (job.get("payload") or {}).get("sending_batch_id")
     with pg.connexion() as cur:
         cur.execute("""SELECT sb.*, c.status AS c_status, c.subject, c.html_storage_key,
-                              c.sender_profile_id
+                              c.sender_profile_id, c.offre_fin
                          FROM sending_batches sb JOIN campaigns c ON c.id = sb.campaign_id
                         WHERE sb.id = %(s)s FOR UPDATE OF sb""", {"s": sb_id})
         sb = cur.fetchone()
@@ -407,6 +441,9 @@ def envoyer_lot(job: dict, *, envoyeur=None) -> dict:
             # Pause ou stop (16/10/2026) : le lot attend la reprise — ce n'est pas un échec
             # (avant : job « mort » et bandeau « Un traitement a échoué » sur la fiche).
             return {"en_attente": sb["c_status"]}
+        if offre_expiree(sb):
+            # Offre passée : le lot ne part pas ; `expirer_offres` stoppe la campagne au tour suivant.
+            return {"en_attente": "offre_expiree"}
         if sb["c_status"] != "sending":
             # Pas de feu vert : le lot attend, le job ne sert à rien.
             raise ErreurDefinitive(f"campagne en « {sb['c_status']} » : lot non envoyé")
@@ -507,7 +544,9 @@ def envoyer_lot(job: dict, *, envoyeur=None) -> dict:
             if time.monotonic() - dernier_controle[0] < 10:
                 return False
             dernier_controle[0] = time.monotonic()
-        if pg.valeur("SELECT status FROM campaigns WHERE id = %(c)s", {"c": cid}) != "sending":
+        etat = pg.ligne("SELECT status, offre_fin FROM campaigns WHERE id = %(c)s", {"c": cid})
+        # Minuit passé en plein lot sur le dernier jour de l'offre : on s'arrête là aussi.
+        if not etat or etat["status"] != "sending" or offre_expiree(etat):
             interrompu.set()
         return interrompu.is_set()
 

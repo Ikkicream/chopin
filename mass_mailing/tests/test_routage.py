@@ -118,7 +118,7 @@ class MoteurComplet(unittest.TestCase):
     def test_equilibre(self):
         pl = plafonds_equilibre({"autres": 2000, "orange": 150, "gmail": 50}, 88)
         self.assertEqual(pl["orange"], 12)      # 2 × 6,8 % de 88, arrondi au-dessus
-        self.assertEqual(pl["gmail"], 4)
+        self.assertEqual(pl["gmail"], 5)      # plancher = palier de départ du pilote (02/12/2026)
         cand = {"orange": [(i, f"o{i}.fr") for i in range(50)], "autres": [(100 + i, f"d{i}.fr") for i in range(200)]}
         pris = choisir(cand, {"orange": 40, "autres": 48}, {"orange": 40, "autres": 100}, ["orange", "autres"], pl)
         self.assertEqual(len(pris["orange"]), 12)

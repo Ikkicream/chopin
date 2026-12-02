@@ -31,6 +31,12 @@ FENETRE_ENVOI = (8, 22)          # Camille, 27/09 : Mass Email envoie de 8h à 2
 REPRISE_APRES_PAUSE_H = 48       # reprise prudente 48 h après la dernière suspension (30/09)
 HEURES_FENETRE = FENETRE_ENVOI[1] - FENETRE_ENVOI[0]
 ECHANTILLON_MIN_24H = 20
+# 02/12/2026 : un seul rebond définitif (1 sur 27 vers Yahoo) suffisait à réduire la messagerie.
+# Ralentir ne fait pas baisser un taux d'adresses mortes ; il en faut au moins 3 pour freiner.
+REBONDS_MIN_24H = 3
+# Une plainte isolée sur un petit échantillon (1 sur 8 vers Orange le 26/11 = « 12,5 % ») : on
+# ralentit de moitié au lieu de couper 48 h la meilleure messagerie. Deux plaintes : pause.
+PLAINTES_ECHANTILLON = 100
 
 # Profils de départ (skill § 5 = source § 9, valeurs basses = prudentes) : débit/h, plafond J1, hausse/jour.
 PROFILS = {
@@ -323,11 +329,29 @@ def decider(etat: dict, m1: dict, m24: dict, aujourd_hui, maintenant: datetime |
     debit = float(etat["debit_heure"])
     tent24 = m24["tentes"]
     plaintes24 = (m24["plaintes"] / m24["acceptes"] * 100) if m24["acceptes"] else 0.0
-    if m24["critiques"] >= 2 or plaintes24 > 0.3:
+    plainte_isolee = (m24["plaintes"] == 1 and m24["acceptes"] < PLAINTES_ECHANTILLON and m24["critiques"] < 2
+                      and etat.get("etat") != "paused")
+    if (m24["critiques"] >= 2 or plaintes24 > 0.3) and not plainte_isolee:
         motif = (f"{m24['critiques']} refus de politique / spam / authentification sur 24 h" if m24["critiques"] >= 2
                  else f"plaintes {plaintes24:.2f} % > 0,3 %")
+        susp = etat.get("derniere_suspension")
+        if etat.get("etat") == "paused" and susp is not None and \
+                ((maintenant or datetime.now(timezone.utc)) - susp).total_seconds() < 86400:
+            # Déjà suspendu depuis moins de 24 h : c'est la MÊME plainte, encore dans la fenêtre de 24 h.
+            # La re-suspendre toutes les 15 min repoussait la reprise de 48 h à chaque fois (Orange :
+            # ~72 h de pause pour une plainte, 26-29/11). Au-delà de 24 h, une plainte est nouvelle.
+            return {"decision": "maintenir", "etat": "paused", "debit": debit,
+                    "motif": f"en pause ({motif}) ; reprise comptée depuis la première suspension", "confiance": "élevée"}
         return {"decision": "suspendre", "etat": "paused", "debit": debit, "motif": motif, "confiance": "élevée"}
     maintenant = maintenant or datetime.now(timezone.utc)
+    if plainte_isolee and etat.get("etat") != "paused":
+        reduit = etat.get("dernier_reduit")
+        if reduit and (maintenant - reduit).total_seconds() < 86400:
+            return {"decision": "maintenir", "etat": "cautious", "debit": debit,
+                    "motif": f"1 plainte sur {m24['acceptes']} acceptés ; déjà réduit il y a moins de 24 h", "confiance": "moyenne"}
+        return {"decision": "reduire", "etat": "cautious", "debit": max(5.0, debit * 0.5),
+                "motif": f"1 plainte sur {m24['acceptes']} acceptés (échantillon < {PLAINTES_ECHANTILLON}) : on ralentit sans couper",
+                "confiance": "moyenne"}
     # Reprise après pause (30/09 : Orange restait en pause pour toujours — sans envoi, « échantillon
     # insuffisant » maintenait la pause indéfiniment). 48 h après la DERNIÈRE suspension, sans nouvelle
     # plainte ni refus critique (vérifié juste au-dessus), la file repart à débit réduit de moitié.
@@ -352,7 +376,8 @@ def decider(etat: dict, m1: dict, m24: dict, aujourd_hui, maintenant: datetime |
                 "motif": f"{m1['limites']} réponse(s) de limitation de débit (4xx) sur 1 h", "confiance": "élevée"}
     taux_def1 = (m1["differes"] / m1["tentes"]) if m1["tentes"] else 0.0
     taux_hb24 = (m24["rebonds"] / tent24) if tent24 else 0.0
-    if (m1["tentes"] >= 10 and taux_def1 > 0.05) or (tent24 >= ECHANTILLON_MIN_24H and taux_hb24 > 0.02):
+    if (m1["tentes"] >= 10 and taux_def1 > 0.05) or (tent24 >= ECHANTILLON_MIN_24H and m24["rebonds"] >= REBONDS_MIN_24H
+                                                     and taux_hb24 > 0.02):
         motif = (f"différés {taux_def1:.1%} sur 1 h" if taux_def1 > 0.05 else f"rebonds durs {taux_hb24:.1%} sur 24 h")
         if depuis_baisse is not None and depuis_baisse < 86400:
             return {"decision": "maintenir", "etat": "cautious", "debit": debit,
@@ -411,8 +436,9 @@ def evaluer() -> int:
     charger_mx()
     maintenant = datetime.now(timezone.utc)
     aujourd_hui = maintenant.astimezone(PARIS).date()
+    # Sans « inconnue » (02/12/2026) : ces événements sans IP ne correspondent à aucune file réelle.
     files = pg.lignes("""SELECT DISTINCT sending_ip, identite, flux, groupe FROM smtp_reponses
-                          WHERE at > now() - interval '30 days'""")
+                          WHERE at > now() - interval '30 days' AND sending_ip <> 'inconnue'""")
     for f in files:
         cle = cle_de(f["sending_ip"], f["identite"], f["flux"], f["groupe"])
         etat = pg.ligne("SELECT * FROM capacite_files WHERE cle = %(c)s", {"c": cle})

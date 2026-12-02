@@ -68,6 +68,19 @@ SPF **et** DKIM doivent passer) ; La Poste depuis sept. 2025 ; Orange exige DMAR
 - JSON-LD Promotions (`DiscountOffer`, `PromotionCard`) dans le `<head>` : badge et date de fin dans
   l'onglet Promotions de Gmail.
 
+- **Images hébergées chez nous, jamais sur un stockage partagé** (02/12/2026, MOJO B : 8 images sur
+  `bemages.s3.amazonaws.com`, le bucket commun de l'éditeur Beefree). Depuis le 02/12, tout HTML enregistré
+  passe par `infra/images.heberger_distantes` : chaque `<img src="https://…">` externe est copiée dans le
+  stockage Mass Email et servie par `mail.cheffer.email/api/public/mass-mailing/img/<empreinte>`. En
+  construisant un mail : ne rien faire de spécial, mais vérifier dans la version en ligne que toutes les
+  images viennent de mail.cheffer.email (les images en `background` CSS ne sont PAS copiées : les éviter).
+- **Avant d'annoncer un défaut du HTML, juger le mail TEL QU'IL PART** (`sweego.nettoyer_html` →
+  `harmonisation.harmoniser` → `desinscription.pied_de_mail`), pas le fichier stocké : les liens « # » de
+  « Voir la version en ligne » et du « Se désinscrire » marqué `data-url-type="unsub"` sont remplis à
+  l'envoi (erreur d'analyse du 02/12).
+- Google Fonts (`<link rel="stylesheet">`) : Gmail et Outlook l'ignorent, Apple Mail l'utilise. Pas un
+  signal de spam : le garder si la marque y tient, toujours avec une police de secours dans la pile.
+
 ## 5. Notre installation face au guide (constats du 26/09/2026)
 
 Domaine d'envoi Mass Email : `news.leclientroi.email` (Sweego, IP partagée).

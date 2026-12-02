@@ -83,6 +83,9 @@ def classer(org: str, ua: str, secondes: float | None = None) -> tuple[str, str]
     rapide = secondes is not None and secondes < DELAI_MACHINE
     if "ggpht" in ua or "GoogleImageProxy" in ua:
         return HUMAIN, "Gmail (proxy d’images)"
+    if "YahooMailProxy" in ua:
+        # 02/12/2026 : Yahoo charge les images à l'ouverture, comme Gmail (classé « machine » jusque-là).
+        return HUMAIN, "Yahoo Mail (proxy d’images)"
     if "ms-office" in ua or "Microsoft Outlook" in ua:
         return HUMAIN, "Outlook bureau"
     if org and _FAI.search(org):

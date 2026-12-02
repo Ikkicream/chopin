@@ -242,7 +242,11 @@ def plafonds_equilibre(restants: dict[str, int], total: int) -> dict[str, int]:
     (guide § 3 « répartition égale entre fournisseurs, ne pas envoyer tout le volume vers Gmail »)."""
     import math
     n = sum(restants.values())
-    return {g: max(1, math.ceil(total * FACTEUR_EQUILIBRE * k / n)) for g, k in restants.items()} if n else {}
+    # Plancher (02/12/2026, MOJO B) : Orange, la messagerie qui lit le plus (18,8 %), était bornée à
+    # 1 mail par vague parce qu'Outlook pesait 98 % de la réserve. L'équilibre sert à freiner les
+    # grosses files, pas à affamer les petites : jamais sous le palier de départ du pilote.
+    return {g: max(1, min(k, pilote.DEPART), math.ceil(total * FACTEUR_EQUILIBRE * k / n))
+            for g, k in restants.items()} if n else {}
 
 
 def restants_equilibre(restants: dict[str, int], exclus: dict[str, str], plan: list[dict]) -> dict[str, int]:
@@ -270,14 +274,15 @@ def domaines_a_bloquer(stats: dict[str, dict], deja: dict[str, str]) -> dict[str
 
 def choisir(candidats: dict[str, list[tuple[int, str]]], volumes: dict[str, int], maxima: dict[str, int],
             ordre: list[str], plafonds: dict[str, int] | None = None, bloques: set[str] | None = None,
-            part: float | None = None, sondes: set[str] | None = None) -> dict[str, list[int]]:
+            part: float | None = None, sondes: set[str] | None = None,
+            parts_reserve: dict[str, float] | None = None) -> dict[str, list[int]]:
     """Le plafond de 10 % se calcule sur la vague RÉELLE (22/10/2026 : vague 40 prévue à ~125,
     partie à 75 → wanadoo.fr à 16 %). On resserre jusqu'à ce que la vague tienne la règle.
     sondes : messageries en sonde, servies jusqu'à leur (petit) volume même au-delà de la part par
     domaine — sinon une sonde Gmail tombe à 1 mail par vague et n'atteint jamais 20/jour (27/11/2026)."""
     total = sum(volumes.values())
     for _ in range(4):
-        pris = _choisir(candidats, volumes, maxima, ordre, plafonds, bloques, total, part, sondes)
+        pris = _choisir(candidats, volumes, maxima, ordre, plafonds, bloques, total, part, sondes, parts_reserve)
         n = sum(len(v) for v in pris.values())
         if n >= total or plafond_domaine(n, part) >= plafond_domaine(total, part):
             return pris
@@ -285,7 +290,8 @@ def choisir(candidats: dict[str, list[tuple[int, str]]], volumes: dict[str, int]
     return pris
 
 
-def _choisir(candidats, volumes, maxima, ordre, plafonds, bloques, total, part=None, sondes=None) -> dict[str, list[int]]:
+def _choisir(candidats, volumes, maxima, ordre, plafonds, bloques, total, part=None, sondes=None,
+             parts_reserve=None) -> dict[str, list[int]]:
     """Fonction PURE : destinataires d'une vague, aucun domaine au-delà de PART_MAX_DOMAINE.
     candidats : {groupe: [(id, domaine)]} dans l'ordre de préférence ; volumes : ce que le plan donne
     à chaque messagerie ; maxima : ce que sa capacité permet (avant warm-up) ; ordre : priorité.
@@ -295,7 +301,18 @@ def _choisir(candidats, volumes, maxima, ordre, plafonds, bloques, total, part=N
     plafonds = plafonds or {}
     bloques = bloques or set()
     sondes = sondes or set()
+    import math
     cap = plafond_domaine(total, part)
+    parts_reserve = parts_reserve or {}
+    # parts_reserve (02/12/2026, MOJO B) : un domaine peut toujours prendre sa part de la RÉSERVE.
+    # Sinon, quand hotmail.fr fait 60 % de ce qui reste, il finit seul en file, la vague se resserre
+    # sur elle-même (35 % de 47, puis de 22, puis de 13…) et la campagne tombe à ~40 mails par jour.
+    caps: dict[str, int] = {}
+
+    def cap_de(d: str) -> int:
+        if d not in caps:
+            caps[d] = max(cap, math.ceil(total * parts_reserve.get(d, 0)))
+        return caps[d]
     par_dom: dict[str, int] = {}
     pris: dict[str, list[int]] = {g: [] for g in ordre}
     vus: set[int] = set()
@@ -307,7 +324,7 @@ def _choisir(candidats, volumes, maxima, ordre, plafonds, bloques, total, part=N
                 continue
             if len(pris[g]) >= jusqua or sum(len(v) for v in pris.values()) >= total:
                 return
-            if i in vus or (g not in sondes and par_dom.get(d, 0) >= cap):
+            if i in vus or (g not in sondes and par_dom.get(d, 0) >= cap_de(d)):
                 continue
             pris[g].append(i); vus.add(i); par_dom[d] = par_dom.get(d, 0) + 1
 
@@ -403,17 +420,37 @@ def _partis_aujourdhui(identite: str) -> dict[str, int]:
     return out
 
 
+# Du plus prudent au plus libre : l'état d'une messagerie servie par plusieurs IP est le plus prudent
+# de ses files actives.
+_ORDRE_ETATS = ("throttled", "cautious", "recovery", "warming", "stable")
+
+
 def _capacites(identite: str) -> dict[str, dict]:
+    """Capacité du jour par messagerie. Une messagerie a une file PAR IP d'envoi : on les ADDITIONNE.
+    Avant le 02/12/2026, la dernière IP lue écrasait les autres — souvent la file fantôme « inconnue »
+    (événements sans IP, jamais servie donc jamais réévaluée) : MOJO B routée vers Microsoft à 67/h au
+    lieu de 157 + 97/h, et Yahoo bridé par une file fantôme à « 100 % de rebonds ». Une file en pause
+    ne compte pas ; la messagerie n'est en pause que si toutes ses files le sont."""
     partis = _partis_aujourdhui(identite)
-    out = {}
+    cumul: dict[str, dict] = {}
     for ip in capacite.tableau()["ips"]:
-        if ip["identite"] != identite:
+        if ip["identite"] != identite or ip["sending_ip"] == "inconnue":
             continue
         for f in ip["files"]:
             if f["flux"] != "market":
                 continue
-            deja = max(f["deja_aujourdhui"], partis.get(f["groupe"], 0))
-            out[f["groupe"]] = {"debit_heure": f["debit_heure"], "restant_jour": max(0, f["max_aujourdhui"] - deja), "etat": f["etat"]}
+            a = cumul.setdefault(f["groupe"], {"debit": 0, "max": 0, "deja": 0, "etats": []})
+            a["etats"].append(f["etat"])
+            a["deja"] += f["deja_aujourdhui"]
+            if f["etat"] != "paused":
+                a["debit"] += f["debit_heure"]
+                a["max"] += f["max_aujourdhui"]
+    out = {}
+    for g, a in cumul.items():
+        actifs = [e for e in a["etats"] if e != "paused"]
+        etat = (min(actifs, key=lambda e: _ORDRE_ETATS.index(e) if e in _ORDRE_ETATS else 0) if actifs else "paused")
+        deja = max(a["deja"], partis.get(g, 0))
+        out[g] = {"debit_heure": a["debit"], "restant_jour": max(0, a["max"] - deja), "etat": etat}
     # Messagerie sans file encore (jamais servie) : profil de départ, moins ce qui est déjà parti.
     for g, n in partis.items():
         if g not in out:
@@ -639,10 +676,17 @@ def vague(campaign_id: str) -> dict:
         candidats[p["groupe"]] = [(i, domaine_de.get(i, "")) for i in ids]
     # Aucun domaine destinataire au-delà de 10 % de la vague (21/10/2026).
     total = sum(p["volume"] for p in plan)
-    plafonds = plafonds_equilibre(restants_equilibre(restants, exclus, plan), total)
+    reserve_eq = restants_equilibre(restants, exclus, plan)
+    plafonds = plafonds_equilibre(reserve_eq, total)
     part_dom = float(rc["part_max_domaine"]) if rc.get("part_max_domaine") is not None else None
+    doms_reserve: dict[str, int] = {}
+    for g in reserve_eq:
+        for _, d in candidats.get(g, []):
+            doms_reserve[d] = doms_reserve.get(d, 0) + 1
+    n_reserve = sum(doms_reserve.values())
+    parts_reserve = {d: k / n_reserve for d, k in doms_reserve.items()} if n_reserve else {}
     selection = choisir(candidats, {p["groupe"]: p["volume"] for p in plan}, maxima, [p["groupe"] for p in plan],
-                        plafonds, set(dom_exclus), part_dom, {p["groupe"] for p in plan if p.get("sonde")})
+                        plafonds, set(dom_exclus), part_dom, {p["groupe"] for p in plan if p.get("sonde")}, parts_reserve)
     cap_dom = plafond_domaine(total, part_dom)
     for p in plan:
         pris = selection.get(p["groupe"], [])

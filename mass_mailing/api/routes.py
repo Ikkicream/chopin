@@ -32,7 +32,7 @@ from fastapi import APIRouter, HTTPException, Request
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from infra import adresses, mailnjoy, pg, stockage, sweego  # noqa: E402
 from infra import adresses as adresses_mod  # noqa: E402
-from jobs import analyze_csv, clics, envoi, file, validation  # noqa: E402
+from jobs import analyze_csv, clics, envoi, file, rapport, validation  # noqa: E402
 from jobs.file import ErreurDefinitive  # noqa: E402
 from infra import clients, fournisseurs  # noqa: E402
 from infra import controle_html, desinscription, domaines, harmonisation, parcours, redaction  # noqa: E402
@@ -607,6 +607,9 @@ async def deposer_html(campaign_id: str, request: Request):
     # Images intégrées → hébergées ; structure réparée (13/10/2026).
     from infra import images
     html, _ = images.heberger(html)
+    # Images hébergées ailleurs (Beefree, S3…) → copiées chez nous (02/12/2026).
+    import asyncio
+    html, _, _ = await asyncio.to_thread(images.heberger_distantes, html)
     html, _ = images.reparer_corps(html)
     try:
         d = stockage.deposer(html.encode("utf-8"), "html", taille_max=5 * 1024 * 1024)
@@ -1222,6 +1225,49 @@ def image_publique(nom: str):
         return Response(status_code=404)
     return Response(r[0], media_type=r[1], headers={"Cache-Control": "public, max-age=31536000, immutable",
                                                    "X-Robots-Tag": "noindex"})
+
+
+# ── Fin de l'offre et rapport final (02/12/2026) ─────────────────────────────
+@router.put("/campaigns/{campaign_id}/offre-fin")
+async def regler_offre_fin(campaign_id: str, request: Request):
+    """Réglable à tout moment, même pendant l'envoi : c'est un frein, pas un changement du message."""
+    from datetime import date as _date
+    acteur = _superadmin(request)
+    c = _campagne(campaign_id)
+    if c["status"] in ("completed", "completed_with_warnings", "archived", "failed"):
+        raise HTTPException(status_code=409, detail="campagne terminée : la date de fin de l'offre ne sert plus")
+    v = ((await request.json()) or {}).get("offre_fin")
+    try:
+        d = _date.fromisoformat(v) if v else None
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="date invalide (AAAA-MM-JJ)")
+    pg.ecrire("UPDATE campaigns SET offre_fin = %(d)s, updated_at = now() WHERE id = %(c)s",
+              {"d": d, "c": campaign_id})
+    _audit(campaign_id, acteur, "campaign.offre_fin",
+           f"Fin de l'offre : {d:%d/%m/%Y}" if d else "Date de fin de l'offre retirée", {"offre_fin": v})
+    return {"ok": True, "offre_fin": d.isoformat() if d else None,
+            "expiree": envoi.offre_expiree({"offre_fin": d})}
+
+
+@router.get("/campaigns/{campaign_id}/rapport")
+def rapport_campagne(campaign_id: str, request: Request):
+    _superadmin(request)
+    _campagne(campaign_id)
+    return {**rapport.calculer(campaign_id), "url": rapport.url_publique(campaign_id)}
+
+
+@public_router.get("/rapport", response_class=HTMLResponse)
+def rapport_public(c: str = ""):
+    """Rapport final à transmettre au client : lien signé, totaux seulement (aucune adresse)."""
+    cid = rapport.lire_jeton(c)
+    try:
+        r = rapport.calculer(cid) if cid else None
+    except LookupError:
+        r = None
+    if not r:
+        return HTMLResponse(_PAGE.format(titre="Rapport introuvable", texte="Ce lien n'est pas ou plus valide."),
+                            status_code=404)
+    return HTMLResponse(rapport.page(r), headers={"X-Robots-Tag": "noindex", "Cache-Control": "no-store"})
 
 
 @public_router.get("/vue", response_class=HTMLResponse)

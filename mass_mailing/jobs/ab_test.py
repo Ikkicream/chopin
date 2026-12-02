@@ -172,6 +172,7 @@ def enregistrer_version(campaign_id: str, acteur: str, variante: str, *, subject
         raise ErreurAB("objet et message HTML requis")
     from infra import images
     html, _ = images.heberger(html)
+    html, _, _ = images.heberger_distantes(html)      # 02/12/2026 : images Beefree/S3 copiées chez nous
     html, _ = images.reparer_corps(html)
     d = stockage.deposer(html.encode("utf-8"), "html", taille_max=5 * 1024 * 1024)
     v = variante.lower()

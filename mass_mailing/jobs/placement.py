@@ -26,6 +26,7 @@ de voir si des humains réapparaissent.
 """
 from __future__ import annotations
 
+import statistics
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -41,6 +42,10 @@ JOURS = 7
 # iCloud (26/11/2026) : en boîte de réception, Apple Mail précharge presque chaque mail. 1 préchargement
 # sur 96 livrés (Hall U Need A) n'est pas une boîte de réception, c'est un dossier Spam.
 MIN_SIGNAL_ICLOUD = 0.10
+# 02/12/2026 : Apple Mail précharge aussi les comptes Outlook/Hotmail qu'il relève — en boîte de
+# réception seulement, pas en indésirables. Ce préchargement est donc un signal de boîte pour
+# Microsoft aussi (MOJO : 32 préchargements, 1 ouverture humaine sur 260 livrés → « spam » à tort).
+SIGNAL_APPLE = {"icloud", "microsoft"}
 BOITE, SPAM, INCONNU = "boite_probable", "spam_probable", "inconnu"
 
 
@@ -107,7 +112,7 @@ def verdict_placement(groupe: str, livres: int, humains: int, apple: int, taux_r
         return INCONNU, f"{livres} livré(s) sur {JOURS} j, {MIN_LIVRES} requis pour juger"
     # iCloud : Apple Mail précharge tout, l'ouverture humaine n'y est jamais visible ; le préchargement
     # (fait à la réception en boîte) compte comme signal.
-    signal = humains + (apple if groupe == "icloud" else 0)
+    signal = humains + (apple if groupe in SIGNAL_APPLE else 0)
     taux = signal / livres
     if signal == 0:
         return SPAM, f"0 vraie ouverture sur {livres} livrés en {JOURS} j"
@@ -141,10 +146,14 @@ def mesurer(identite: str) -> dict[str, dict]:
         s["humains"] += int(v == "humain" or x["clic"])
         s["apple"] += int(v == "apple" and not x["clic"])
         s["machines"] += int(v == "machine" and not x["clic"])
+    # Référence = MÉDIANE des autres messageries jugeables (02/12) : la moyenne pondérée était tirée
+    # par la meilleure (Orange 13,9 % → « ailleurs 6,1 % ») et faisait passer les autres pour du spam.
+    taux = {g: (s["humains"] + (s["apple"] if g in SIGNAL_APPLE else 0)) / s["livres"]
+            for g, s in stats.items() if s["livres"] >= MIN_LIVRES}
     for g, s in stats.items():
         autres_l = sum(t["livres"] for h, t in stats.items() if h != g)
-        autres_h = sum(t["humains"] for h, t in stats.items() if h != g)
-        ref = (autres_h / autres_l) if autres_l >= MIN_LIVRES_REFERENCE else None
+        autres = sorted(t for h, t in taux.items() if h != g)
+        ref = statistics.median(autres) if autres and autres_l >= MIN_LIVRES_REFERENCE else None
         s["etat"], s["motif"] = verdict_placement(g, s["livres"], s["humains"], s["apple"], ref)
     return stats
 

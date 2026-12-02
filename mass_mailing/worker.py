@@ -150,6 +150,8 @@ def _tour_clients(menage: bool) -> bool:
                     n = file.liberer_orphelins(minutes=180) + _liberer_jobs_de_workers_morts()
                     if n:
                         _log(f"[{c['slug']}] {n} job(s) orphelin(s) rendu(s) à la file")
+                for cid in envoi.expirer_offres():
+                    _log(f"[{c['slug']}] campagne {cid} : offre expirée, campagne stoppée")
                 for cid in envoi.declencher_programmations():
                     _log(f"[{c['slug']}] campagne {cid} : départ programmé déclenché")
                 # Délivrabilité (13/10/2026) : capacité apprise par messagerie (événements Resend) toutes
@@ -309,6 +311,8 @@ def boucle() -> None:
                 _log(f"statistiques non relues : {e}")
             derniere_synchro = time.time()
         try:
+            for cid in envoi.expirer_offres():
+                _log(f"campagne {cid} : offre expirée, campagne stoppée")
             for cid in envoi.declencher_programmations():
                 _log(f"campagne {cid} : départ programmé déclenché")
         except Exception as e:  # noqa: BLE001

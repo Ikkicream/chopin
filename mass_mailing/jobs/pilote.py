@@ -55,6 +55,7 @@ SONDE_MAX = 60              # au-delà, une sonde sans un seul signal est « per
 REBONDS_ROUGE = 0.03
 REBONDS_ORANGE = 0.02
 MIN_POUR_TAUX = 20          # sous 20 envois, un taux de rebond ne veut rien dire
+REBONDS_MIN = 3             # 02/12 : et sous 3 rebonds non plus (ROUGE sur 1 rebond Yahoo sur 33)
 VERT, ORANGE, ROUGE, EN_SONDE, STOP = "vert", "orange", "rouge", "sonde", "stop"
 # STOP n'est plus jamais rendu (27/11) ; la constante reste pour lire les décisions anciennes.
 
@@ -83,7 +84,7 @@ def juger(placement_etat: str | None, envoyes: int, rebonds: int, nouvelles_plai
     taux = rebonds / envoyes if envoyes else 0.0
     if nouvelles_plaintes:
         return ROUGE, f"{nouvelles_plaintes} nouvelle(s) plainte(s)"
-    if envoyes >= MIN_POUR_TAUX and taux > REBONDS_ROUGE:
+    if envoyes >= MIN_POUR_TAUX and rebonds >= REBONDS_MIN and taux > REBONDS_ROUGE:
         return ROUGE, f"rebonds définitifs {taux:.1%} sur {envoyes} envois (48 h)"
     if placement_etat == placement.SPAM:
         if sonde_signaux >= SORTIE_SIGNAUX and sonde_livres and sonde_signaux / sonde_livres >= SORTIE_TAUX:
@@ -95,7 +96,7 @@ def juger(placement_etat: str | None, envoyes: int, rebonds: int, nouvelles_plai
         return EN_SONDE, f"spam probable — sonde : {sonde_signaux} signal(aux) sur {sonde_livres} livrés"
     if frein:
         return ORANGE, "le fournisseur a freiné (réponses 4xx ou reports)"
-    if envoyes >= MIN_POUR_TAUX and taux > REBONDS_ORANGE:
+    if envoyes >= MIN_POUR_TAUX and rebonds >= REBONDS_MIN and taux > REBONDS_ORANGE:
         return ORANGE, f"rebonds définitifs {taux:.1%} sur {envoyes} envois (48 h)"
     return VERT, f"sain : rebonds {taux:.1%} sur {envoyes} envois (48 h), aucune plainte, aucun freinage"
 
@@ -168,7 +169,12 @@ def _freins(identite: str, depuis: dict[str, object]) -> set[str]:
     dernière décision du pilote (6 h si aucune)."""
     out = set()
     for x in pg.lignes("""SELECT cle, max(at) AS at FROM capacite_decisions
-                           WHERE cle LIKE %(p)s AND decision IN ('reduire', 'suspendre') AND at > now() - interval '6 hours'
+                           WHERE cle LIKE %(p)s AND at > now() - interval '6 hours'
+                             AND cle NOT LIKE 'inconnue|%%'
+                             -- 02/12 : un frein du FOURNISSEUR (4xx, différés, pause), pas une réduction pour
+                             -- rebonds — sinon le même rebond est compté deux fois (Yahoo, 01/12).
+                             AND (decision = 'suspendre' OR (decision = 'reduire'
+                                  AND (motif ILIKE '%%limitation%%' OR motif ILIKE '%%différés%%')))
                            GROUP BY cle""", {"p": "%|" + identite + "|market|%"}):
         g = x["cle"].rsplit("|", 1)[-1]
         if depuis.get(g) is None or x["at"] > depuis[g]:
