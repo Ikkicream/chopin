@@ -341,6 +341,10 @@ def _liste_espace(archives: bool) -> list[dict]:
         cur.execute("SET LOCAL jit = off")
         cur.execute("""
         SELECT ent.*, c.id, c.internal_name, c.status, c.subject, c.dispatch_mode,
+               COALESCE(NULLIF(trim(c.from_name), ''),
+                        (SELECT sp.from_name FROM sender_profiles sp
+                          WHERE sp.active AND (sp.id = c.sender_profile_id OR (c.sender_profile_id IS NULL AND sp.is_default))
+                          ORDER BY (sp.id = c.sender_profile_id) DESC NULLS LAST LIMIT 1)) AS from_name,
                c.created_at, c.updated_at, c.created_by, c.target_version,
                tv.original_filename, tv.unique_emails, tv.validation_eligible_count,
                tv.total_rows, fam.safe, fam.risky, fam.spam, fam.non_verifies,
@@ -349,7 +353,7 @@ def _liste_espace(archives: bool) -> list[dict]:
                  WHERE v.campaign_id = c.id AND v.status = 'completed') AS lots_valides,
                (SELECT COALESCE(sum(eligible_count), 0) FROM validation_batches v
                  WHERE v.campaign_id = c.id) AS eligibles,
-               st.envoyes, st.livres, st.ouverts, st.cliques, st.rebonds, st.ouvertures_uniques, st.plaintes,
+               st.envoyes, st.livres, st.ouverts, st.cliques, st.rebonds, st.desinscrits, st.ouvertures_uniques, st.plaintes,
                st.debut_envoi, st.fin_envoi, c.scheduled_at,
                ev.summary AS derniere_activite, ev.created_at AS derniere_activite_le
           FROM campaigns c
@@ -359,6 +363,8 @@ def _liste_espace(archives: bool) -> list[dict]:
                       count(*) FILTER (WHERE r.opened_at IS NOT NULL) AS ouverts,
                       count(*) FILTER (WHERE r.clicked_at IS NOT NULL) AS cliques,
                       count(*) FILTER (WHERE r.bounced_at IS NOT NULL) AS rebonds,
+                      -- Ligne « Désabonnés » de la carte Statistiques (Camille, 04/12/2026).
+                      count(*) FILTER (WHERE r.unsubscribed_at IS NOT NULL) AS desinscrits,
                       -- Colonnes Début / Fin du tableau (Camille, 27/09) : premier et dernier mail parti.
                       min(r.submitted_at) AS debut_envoi, max(r.submitted_at) AS fin_envoi,
                       -- Mini-carte « Webmails » : ouvertures uniques hors robots, plaintes.
