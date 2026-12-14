@@ -105,6 +105,10 @@ Assistant (5 étapes, autosauvegarde) : **1. Libellé + public (B2C/B2B)** → *
 
 ## 8. Déployer, tester, montrer
 
+- **Depuis le 14/12/2026, `mass_mailing/` est une copie du dépôt `Ikkicream/mass-email-api` : ne jamais
+  y modifier le code à la main.** Branche et PR sur ce dépôt (CI verte), essai en recette, fusion, puis
+  `bash scripts/deployer_mass_email.sh api`, qui fait `git pull` de `main` et refuse une copie modifiée.
+  Mode d'emploi : `mass_mailing/.claude/skills/mass-email-deploiement/SKILL.md`.
 - **Serveur** : les modifications de `mass_mailing/` ne prennent effet qu'au redémarrage de `mass-mailing-api`
   et/ou `mass-mailing-worker` (PM2, compte autoblog). Écrire du code **rétrocompatible** : le worker peut
   redémarrer à tout moment.

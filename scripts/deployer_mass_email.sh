@@ -64,11 +64,63 @@ attendre_worker_vide() {
   echec "worker toujours occupé après 10 min : redémarrage du worker reporté"
 }
 
+# Phase 1, étape 5 (14/12/2026) : la recette passe sur le commit EXACT qui va partir, puis fumée,
+# intrusion (rôle PostgreSQL) et cloisonnement (le client demo attaque le client autre par toutes
+# les routes). Un seul échec arrête tout avant de toucher à la production.
+RECETTE=/home/autoblog/recette-mass-email
+recette_verte() {
+  journal "recette : passage sur ${1:0:7}, puis fumée, intrusion et cloisonnement"
+  en_autoblog "cd $RECETTE/mass_mailing && git fetch -q origin && git checkout -q main && git merge -q --ff-only $1" \
+    || echec "recette : impossible de passer sur ${1:0:7} (copie de recette modifiée ?)"
+  en_autoblog "cd $RECETTE/mass_mailing && set -a && . ../.env && set +a && export MASS_MAILING_STOCKAGE=$RECETTE/data/mass_mailing && python3 -c '
+import sys; sys.path.insert(0, \".\")
+from infra import pg, clients
+pg.appliquer_schema()
+[clients.provisionner(c[\"slug\"]) for c in clients.lister()]'" >/tmp/deploy_recette.log 2>&1 \
+    || { tail -20 /tmp/deploy_recette.log; echec "recette : migration du schéma"; }
+  en_autoblog "pm2 restart mass-mailing-api-recette >/dev/null && pm2 stop mass-mailing-worker-recette >/dev/null"
+  sleep 6
+  # Worker arrêté pendant le test : il pourrait écrire chez le client B et fausser l'empreinte.
+  if en_autoblog "cd $RECETTE && python3 mass_mailing/recette/fumee.py && python3 mass_mailing/recette/intrusion.py \
+                  && python3 mass_mailing/recette/cloisonnement.py --json /tmp/cloisonnement.json \
+                  && python3 mass_mailing/recette/backoffice.py \
+                  && python3 mass_mailing/recette/banc.py 1 10 \
+                  && python3 mass_mailing/recette/rapports.py" >/tmp/deploy_recette.log 2>&1; then
+    en_autoblog "pm2 start mass-mailing-worker-recette >/dev/null"
+    journal "recette verte : $(grep -E '^[0-9]+ appels' /tmp/deploy_recette.log | cut -c1-80)"
+    # La recette montre aussi sa preuve (écran Environnement de la recette).
+    install -o autoblog -g autoblog -m 644 /tmp/cloisonnement.json "$RECETTE/data/mass_mailing/cloisonnement.json"
+  else
+    en_autoblog "pm2 start mass-mailing-worker-recette >/dev/null"
+    grep -E "ÉCHEC|FUITE|ÉCRIT|ROMPU|Error" /tmp/deploy_recette.log | head -20
+    echec "recette rouge : production non touchée (détail : /tmp/deploy_recette.log)"
+  fi
+}
+
 deployer_api() {
+  # Depuis la bascule du 14/12/2026, mass_mailing/ est une copie de Ikkicream/mass-email-api :
+  # on déploie `main`, jamais une modification faite à la main sur le serveur.
+  MM=$GENESIS/mass_mailing
+  [ -z "$(en_autoblog "cd $MM && git status --porcelain")" ] \
+    || echec "modifications locales dans mass_mailing (git status) : passer par une branche et une PR"
+  AVANT=$(en_autoblog "cd $MM && git rev-parse HEAD")
+  en_autoblog "cd $MM && git fetch -q origin main" || echec "git fetch de main"
+  SHA=$(en_autoblog "cd $MM && git rev-parse origin/main")     # figé : on déploie ce que la recette a testé
+  recette_verte "$SHA"
+  en_autoblog "cd $MM && git merge -q --ff-only $SHA" || echec "avance rapide vers ${SHA:0:7}"
+  # Scripts lancés en root par le cron des rôles : copies à root, prises dans main (jamais le dépôt lui-même).
+  install -d -o root -g root -m 755 /usr/local/sbin/mass-email
+  install -o root -g root -m 755 "$MM/outils/activer_role_client.sh" "$MM/outils/activer_roles_en_attente.sh" /usr/local/sbin/mass-email/
+  journal "API : main $(en_autoblog "cd $MM && git log --oneline -1") (avant : ${AVANT:0:7})"
   journal "API : chargement des modules et tests"
-  en_autoblog "cd $GENESIS/mass_mailing && set -a && . ../.env && set +a && python3 -c 'import serveur, worker' && \
+  # Les tests tournent sur la base de RECETTE, jamais sur la production : un test d'intégration
+  # (test_bigmatch, 14/12/2026) a créé un client dans la base de production. Le code testé reste
+  # celui de la production ($GENESIS/mass_mailing).
+  en_autoblog "cd $GENESIS/mass_mailing && set -a && . $RECETTE/.env && set +a && export MASS_MAILING_STOCKAGE=$RECETTE/data/mass_mailing \
+     && case \"\$PG_DSN\" in *cheffer_recette*) ;; *) echo 'PG_DSN de recette introuvable'; exit 1;; esac \
+     && python3 -c 'import serveur, worker' && \
      for t in tests/test_*.py; do python3 -m unittest tests.\$(basename \$t .py) >/dev/null 2>&1 || { echo \"KO \$t\"; exit 1; }; done" \
-     >/tmp/deploy_api.log 2>&1 || { cat /tmp/deploy_api.log | tail -20; echec "tests Mass Email"; }
+     >/tmp/deploy_api.log 2>&1 || { cat /tmp/deploy_api.log | tail -20; en_autoblog "cd $MM && git reset -q --hard $AVANT"; echec "tests Mass Email (code remis sur ${AVANT:0:7})"; }
   en_autoblog "cd $GENESIS/mass_mailing && set -a && . ../.env && set +a && python3 -c '
 import sys; sys.path.insert(0, \".\")
 from infra import pg, clients
@@ -82,7 +134,8 @@ pg.appliquer_schema()
   attendre_worker_vide
   en_autoblog "pm2 restart mass-mailing-worker" >/dev/null || echec "restart mass-mailing-worker"
   sleep 3
-  journal "API + worker : en ligne"
+  install -o autoblog -g autoblog -m 644 /tmp/cloisonnement.json "$GENESIS/data/mass_mailing/cloisonnement.json"
+  journal "API + worker : en ligne (cloisonnement prouvé sur ${SHA:0:7})"
 }
 
 deployer_cheffer() {

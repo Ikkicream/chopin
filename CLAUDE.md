@@ -174,3 +174,9 @@ scp ~/.ssh/genesis-master-key genesis:/home/autoblog/genesis/data/.master_key
 - Serper : illimité tant que crédits restent (vérif live via UI Scrapper)
 - Mailnjoy : 1 crédit/check, à recharger via UI
 - DeepSeek : usage rédaction articles + qualifier sectoriel
+
+## Mass Email (depuis le 14/12/2026)
+
+`mass_mailing/` n'est plus suivi par ce dépôt : c'est une copie de `Ikkicream/mass-email-api`. On n'y
+modifie rien à la main, on passe par une PR puis `scripts/deployer_mass_email.sh api`.
+Voir `mass_mailing/CLAUDE.md`.
