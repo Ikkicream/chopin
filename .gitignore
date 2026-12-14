@@ -33,3 +33,7 @@ google-indexing-key.json
 # `sauvegarde_hors_machine.sh` le 2026-08-28, laissant le dépôt bloqué trois jours sur
 # la branche orpheline `sauvegarde/courante-tmp` — et `main` figé au 27/08.
 logs/
+
+# Mass Email vit dans son propre dépôt depuis le 14/12/2026 (Ikkicream/mass-email-api) :
+# ce dossier est une copie de travail de ce dépôt, déployée par scripts/deployer_mass_email.sh.
+mass_mailing/
