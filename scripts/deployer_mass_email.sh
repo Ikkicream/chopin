@@ -27,6 +27,10 @@ journal() { echo "[$(date -u '+%F %T')] $*" | tee -a "$LOG"; }
 echec() { journal "ÉCHEC : $*"; exit 1; }
 
 deployer_ui() {
+  # Comme pour l'API : on construit main tel que fusionné, jamais une copie retouchée à la main.
+  [ -z "$(en_autoblog "cd $UI && git status --porcelain --untracked-files=no")" ] || echec "UI : copie modifiée à la main, rien n'est construit"
+  en_autoblog "cd $UI && git fetch -q origin && git checkout -q main && git merge -q --ff-only origin/main" || echec "UI : main ne s'avance pas (ff-only)"
+  journal "UI : main $(en_autoblog "cd $UI && git log --oneline -1 | cut -c1-80")"
   journal "UI : typage"
   en_autoblog "cd $UI && npx tsc --noEmit" >/tmp/deploy_tsc.log 2>&1 || { tail -20 /tmp/deploy_tsc.log; echec "typage UI"; }
   journal "UI : compilation de vérification (.next-verify)"
@@ -85,7 +89,8 @@ pg.appliquer_schema()
                   && python3 mass_mailing/recette/cloisonnement.py --json /tmp/cloisonnement.json \
                   && python3 mass_mailing/recette/backoffice.py \
                   && python3 mass_mailing/recette/banc.py 1 10 \
-                  && python3 mass_mailing/recette/rapports.py" >/tmp/deploy_recette.log 2>&1; then
+                  && python3 mass_mailing/recette/rapports.py \
+                  && python3 mass_mailing/recette/formulaires.py" >/tmp/deploy_recette.log 2>&1; then
     en_autoblog "pm2 start mass-mailing-worker-recette >/dev/null"
     journal "recette verte : $(grep -E '^[0-9]+ appels' /tmp/deploy_recette.log | cut -c1-80)"
     # La recette montre aussi sa preuve (écran Environnement de la recette).
