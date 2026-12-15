@@ -78,7 +78,8 @@ def _conn():
     # premier, dont les connexions ne sont plus rendues à personne.
     with _VERROU_POOL:
         if _POOL_PG is None:
-            _POOL_PG = psycopg2.pool.ThreadedConnectionPool(1, 6, _dsn())
+            from pool_pg import PoolQuiAttend
+            _POOL_PG = PoolQuiAttend(1, 6, _dsn())
     return _POOL_PG.getconn()
 
 

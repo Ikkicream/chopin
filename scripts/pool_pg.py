@@ -33,6 +33,39 @@ _POOL = None
 _LOCK = threading.Lock()
 
 
+class PoolQuiAttend:
+    """Fabrique un `ThreadedConnectionPool` qui fait ATTENDRE au lieu de refuser.
+
+    psycopg2 lève « connection pool exhausted » dès que toutes les connexions sont prises.
+    Le tableau de bord lance une quinzaine d'appels d'un coup : ceux qui arrivaient en
+    dernier recevaient un 503 (15/12/2026, compteurs, campagnes, boîte mail). Ici une
+    demande attend jusqu'à 10 s qu'une connexion revienne.
+    """
+
+    def __new__(cls, minconn, maxconn, *args, attente=10.0, **kwargs):
+        import psycopg2.pool
+
+        class _Pool(psycopg2.pool.ThreadedConnectionPool):
+            def __init__(self):
+                super().__init__(minconn, maxconn, *args, **kwargs)
+                self._places = threading.BoundedSemaphore(maxconn)
+
+            def getconn(self, key=None):
+                if not self._places.acquire(timeout=attente):
+                    raise psycopg2.pool.PoolError(f"connection pool exhausted ({attente:g} s d'attente)")
+                try:
+                    return super().getconn(key)
+                except BaseException:
+                    self._places.release()
+                    raise
+
+            def putconn(self, conn=None, key=None, close=False):
+                super().putconn(conn, key, close)   # lève si la connexion n'est pas à nous : on ne libère rien
+                self._places.release()
+
+        return _Pool()
+
+
 def _dsn() -> str:
     for ligne in ENV_FILE.read_text().splitlines():
         if ligne.startswith("PG_DSN="):
@@ -51,7 +84,7 @@ def _conn():
     import psycopg2.pool
     with _LOCK:
         if _POOL is None:
-            _POOL = psycopg2.pool.ThreadedConnectionPool(1, 10, _dsn())
+            _POOL = PoolQuiAttend(1, 10, _dsn())
     return _POOL.getconn()
 
 
