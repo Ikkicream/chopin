@@ -17,7 +17,9 @@ if [ -d ".git" ]; then
   git add -A
   git diff --cached --quiet || {
     git commit -m "auto: backup quotidien $DATE" --author="Genesis Bot <bot@genesis.local>"
-    PUSH_OUT=$(GIT_TERMINAL_PROMPT=0 git push origin main 2>&1) || {
+    # main sur GitHub est un vestige bloqué depuis le 17/06 (secret dans l'historique) : l'historique
+    # propre vit sur main-nettoye, rétablie le 15/12/2026.
+    PUSH_OUT=$(GIT_TERMINAL_PROMPT=0 git push origin main:main-nettoye 2>&1) || {
       echo "[WARN] git push failed:"
       echo "$PUSH_OUT" | sed 's/^/  /'
       echo "  → Fix: configurer un PAT GitHub avec credential.helper store ou remote URL avec token"
