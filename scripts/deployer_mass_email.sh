@@ -82,7 +82,7 @@ from infra import pg, clients
 pg.appliquer_schema()
 [clients.provisionner(c[\"slug\"]) for c in clients.lister()]'" >/tmp/deploy_recette.log 2>&1 \
     || { tail -20 /tmp/deploy_recette.log; echec "recette : migration du schéma"; }
-  en_autoblog "pm2 restart mass-mailing-api-recette >/dev/null && pm2 stop mass-mailing-worker-recette >/dev/null"
+  en_autoblog "pm2 restart mass-mailing-api-recette faux-bigmatch-recette >/dev/null && pm2 stop mass-mailing-worker-recette >/dev/null"
   sleep 6
   # Worker arrêté pendant le test : il pourrait écrire chez le client B et fausser l'empreinte.
   if en_autoblog "cd $RECETTE && python3 mass_mailing/recette/fumee.py && python3 mass_mailing/recette/intrusion.py \
@@ -90,7 +90,8 @@ pg.appliquer_schema()
                   && python3 mass_mailing/recette/backoffice.py \
                   && python3 mass_mailing/recette/banc.py 1 10 \
                   && python3 mass_mailing/recette/rapports.py \
-                  && python3 mass_mailing/recette/formulaires.py" >/tmp/deploy_recette.log 2>&1; then
+                  && python3 mass_mailing/recette/formulaires.py \
+                  && python3 mass_mailing/recette/bigmatch.py" >/tmp/deploy_recette.log 2>&1; then
     en_autoblog "pm2 start mass-mailing-worker-recette >/dev/null"
     journal "recette verte : $(grep -E '^[0-9]+ appels' /tmp/deploy_recette.log | cut -c1-80)"
     # La recette montre aussi sa preuve (écran Environnement de la recette).
